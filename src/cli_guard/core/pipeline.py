@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import re
+from urllib.parse import urlparse
 
 from cli_guard.agent.investigator import run_investigator_agent
 from cli_guard.agent.triage_llm import run_triage_llm
 from cli_guard.config import Settings
 from cli_guard.core.advisories import AdvisoryClient
 from cli_guard.core.cache import VerdictCache
+from cli_guard.core.deobfuscate import split_lines_lf
 from cli_guard.core.verifier import verify_llm_verdict
 from cli_guard.ecosystems.base import EcosystemAdapter, InMemoryArchive
 from cli_guard.ecosystems.npm.ast_scanner import INSTALL_HOOK_NAMES
@@ -59,8 +62,11 @@ def score_static_report(
 
     # 3. Typosquatting / phantom deps / external URLs
     if report.typosquat_targets:
-        score += 30
-        det_floor = True
+        if meta.name.startswith("@"):
+            score += 20
+        else:
+            score += 30
+            det_floor = True
         reasons.append(
             f"Potential typosquat of popular package(s): {', '.join(report.typosquat_targets)}"
         )
@@ -116,7 +122,7 @@ def score_static_report(
         score += 35
         reasons.append("Install-reachable dynamic eval/Function or computed require()")
     elif CapabilityKind.COMPUTED_REQUIRE in all_kinds:
-        score += 20
+        score += 10
         reasons.append("Contains computed/dynamic require() hiding import graph")
 
     if is_exec_target:
@@ -135,7 +141,7 @@ def score_static_report(
         for f in caps.findings
     )
     if high_sev_sensitive and CapabilityKind.NETWORK in all_kinds:
-        score += 30
+        score += 20 if meta.has_provenance else 30
         reasons.append("References sensitive credential paths (.npmrc/.ssh/.aws/wallets) alongside network code")
 
     if caps.has_invisible_unicode:
@@ -156,8 +162,9 @@ def score_static_report(
 
     # 6. Version diff signals (catch compromised patch releases!)
     if diff is not None:
-        added_install_hooks = [k for k in diff.added_scripts if k in INSTALL_HOOK_NAMES]
-        mod_install_hooks = [k for k in diff.modified_scripts if k in INSTALL_HOOK_NAMES]
+        all_install_hooks = set(INSTALL_HOOK_NAMES) | {"setup.py", "build-backend"}
+        added_install_hooks = [k for k in diff.added_scripts if k in all_install_hooks]
+        mod_install_hooks = [k for k in diff.modified_scripts if k in all_install_hooks]
         if added_install_hooks:
             score += 30
             det_floor = True
@@ -226,7 +233,7 @@ def _extract_cited_excerpts(
         text = text_files.get(norm)
         if text is None:
             return
-        lines = text.splitlines()
+        lines = split_lines_lf(text)
         if not lines:
             return
         s = max(1, start - 2)
@@ -262,6 +269,60 @@ def _extract_cited_excerpts(
     return excerpts
 
 
+_CAMPAIGN_URL_RE = re.compile(r"https?://[^\s'\"`<>)}\]]{4,200}")
+_SHARED_NON_CAMPAIGN_HOSTS: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "127.0.0.1",
+        "0.0.0.0",
+        "registry.npmjs.org",
+        "npmjs.org",
+        "www.npmjs.com",
+        "github.com",
+        "api.github.com",
+        "gitlab.com",
+        "bitbucket.org",
+        "nodejs.org",
+        "reactjs.org",
+        "typescriptlang.org",
+        "json-schema.org",
+        "schema.org",
+        "spdx.org",
+        "opensource.org",
+        "mozilla.org",
+        "developer.mozilla.org",
+        "w3.org",
+        "www.w3.org",
+        "example.com",
+        "webhook.site",
+    }
+)
+
+
+def _extract_candidate_campaign_urls(texts: list[str]) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+    for text in texts:
+        for m in _CAMPAIGN_URL_RE.finditer(text):
+            raw = m.group(0).rstrip(".,;:)")
+            try:
+                parsed = urlparse(raw)
+                host = (parsed.hostname or "").lower()
+            except Exception:
+                continue
+            if not host or host in _SHARED_NON_CAMPAIGN_HOSTS:
+                continue
+            # Require a concrete path beyond root `/` or an IP host so bare brand homepages aren't stored
+            is_ip = host.replace(".", "").isdigit()
+            if not is_ip and (not parsed.path or parsed.path == "/"):
+                continue
+            norm = raw.rstrip("/")
+            if norm not in seen:
+                seen.add(norm)
+                urls.append(norm)
+    return urls[:40]
+
+
 class SecurityPipeline:
     """Orchestrates Layer 0 (Cache/OSV/Age) -> Layer 1 (AST+Diff) -> Layer 2 (Triage) -> Layer 3 (Investigator)."""
 
@@ -289,6 +350,7 @@ class SecurityPipeline:
         record_scan: bool = True,
         enable_diff: bool = True,
         enable_llm: bool = True,
+        triage_only: bool = False,
         force_investigate: bool = False,
         prefetched_metadata: PackageMetadata | None = None,
         scan_source: str = "check",
@@ -345,6 +407,19 @@ class SecurityPipeline:
             is_exec_target=spec.is_exec_target,
             cooldown_hours=self.settings.cooldown_hours,
         )
+
+        # Layer 1b: Cross-package campaign infrastructure memory (0 LLM tokens for repeat C2 URLs)
+        archive_urls = _extract_candidate_campaign_urls(
+            [txt for path, txt in archive.text_files.items() if path != "README.md"]
+        )
+        campaign_hits = self.cache.match_campaign_endpoints(archive_urls)
+        if campaign_hits:
+            static_report.risk_score = 100
+            static_report.deterministic_block = True
+            for hit_url, src_pkg, _ in campaign_hits[:3]:
+                static_report.risk_reasons.append(
+                    f"Matches known malicious campaign endpoint `{hit_url}` (from {src_pkg})"
+                )
 
         # Fast-exit deterministic block (unless user explicitly wants forensic investigation)
         if static_report.deterministic_block and not force_investigate:
@@ -420,9 +495,15 @@ class SecurityPipeline:
                         archive.text_files,
                     )
                     needs_deep_dive = (
-                        static_report.risk_score >= self.settings.investigator_risk_threshold
-                        or llm_verdict.verdict == VerdictLabel.SUSPICIOUS
-                        or llm_verdict.confidence < 0.75
+                        not triage_only
+                        and (
+                            llm_verdict.verdict == VerdictLabel.SUSPICIOUS
+                            or llm_verdict.confidence < 0.75
+                            or (
+                                llm_verdict.verdict == VerdictLabel.MALICIOUS
+                                and static_report.risk_score >= self.settings.investigator_risk_threshold
+                            )
+                        )
                     )
                     if needs_deep_dive:
                         layers_run.append("layer3_investigator")
@@ -469,6 +550,20 @@ class SecurityPipeline:
             excerpts = _extract_cited_excerpts(static_report, llm_verdict, archive.text_files)
             if excerpts:
                 extra["cited_excerpts"] = excerpts
+
+        if (
+            final_verdict == VerdictLabel.MALICIOUS
+            and llm_verdict is not None
+            and not static_report.deterministic_block
+        ):
+            # Record concrete cited external URLs from LLM-confirmed malware for cross-package campaign memory
+            cited_texts = [str(ex.get("excerpt", "")) for ex in (extra.get("cited_excerpts") or [])]
+            for c_url in _extract_candidate_campaign_urls(cited_texts)[:5]:
+                self.cache.record_campaign_endpoint(
+                    c_url,
+                    source_pkg=f"{meta.name}@{meta.version}",
+                    reason=summary,
+                )
 
         report = FinalReport(
             ecosystem=meta.ecosystem,

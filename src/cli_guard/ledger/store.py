@@ -428,6 +428,8 @@ class FindingsLedgerStore:
         if not fdata:
             raise FileNotFoundError(f"Finding `{finding_id}` not found.")
         rep = fdata["report"]
+        eco = str(rep.get("ecosystem") or "npm").lower()
+        osv_eco = "PyPI" if eco == "pypi" else eco
         return {
             "schema_version": "1.6.0",
             "id": f"CG-{finding_id}",
@@ -436,7 +438,7 @@ class FindingsLedgerStore:
             "affected": [
                 {
                     "package": {
-                        "ecosystem": "npm",
+                        "ecosystem": osv_eco,
                         "name": rep["name"],
                     },
                     "versions": [rep["version"]],

@@ -70,6 +70,13 @@ CREATE TABLE IF NOT EXISTS osv_vulns (
     refs_json TEXT NOT NULL DEFAULT '[]',
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS campaign_endpoints (
+    url TEXT PRIMARY KEY,
+    reason TEXT NOT NULL DEFAULT '',
+    source_pkg TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
 """
 
 
@@ -330,16 +337,22 @@ class VerdictCache:
     def list_scanned_packages(
         self,
         *,
-        ecosystem: str = "npm",
+        ecosystem: str | None = "npm",
         verdicts: list[str] | None = None,
         limit: int | None = None,
     ) -> list[dict]:
-        query = "SELECT * FROM scanned_packages WHERE ecosystem = ?"
-        params: list[object] = [ecosystem]
+        clauses: list[str] = []
+        params: list[object] = []
+        if ecosystem is not None:
+            clauses.append("ecosystem = ?")
+            params.append(ecosystem)
         if verdicts:
             placeholders = ",".join("?" for _ in verdicts)
-            query += f" AND verdict IN ({placeholders})"
+            clauses.append(f"verdict IN ({placeholders})")
             params.extend(verdicts)
+        query = "SELECT * FROM scanned_packages"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY scanned_at DESC"
         if limit is not None:
             query += " LIMIT ?"
@@ -379,13 +392,74 @@ class VerdictCache:
                 (key, value, time.time()),
             )
 
-    def count_scanned_by_verdict(self, *, ecosystem: str = "npm") -> dict[str, int]:
-        """Return exact all-time counts grouped by verdict without row limits."""
+    def get_daily_llm_count(self, day_utc: str) -> int:
+        raw = self.get_state(f"llm_daily_calls:{day_utc}")
+        try:
+            return int(raw) if raw else 0
+        except ValueError:
+            return 0
+
+    def try_consume_daily_llm_budget(self, day_utc: str, max_daily: int) -> tuple[bool, int]:
+        """Atomically check and increment daily LLM escalation count (max_daily <= 0 means unlimited)."""
+        key = f"llm_daily_calls:{day_utc}"
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT value FROM monitor_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+            cur = int(row["value"]) if row and str(row["value"]).isdigit() else 0
+            if max_daily > 0 and cur >= max_daily:
+                conn.rollback()
+                return False, cur
+            new_val = cur + 1
+            conn.execute(
+                "INSERT OR REPLACE INTO monitor_state (key, value, updated_at) VALUES (?, ?, ?)",
+                (key, str(new_val), time.time()),
+            )
+            conn.commit()
+            return True, new_val
+
+    def record_campaign_endpoint(self, url: str, *, source_pkg: str, reason: str = "") -> None:
+        norm = url.strip().rstrip("/")
+        if not norm:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO campaign_endpoints (url, reason, source_pkg, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (norm, reason[:300], source_pkg[:200], time.time()),
+            )
+
+    def match_campaign_endpoints(self, urls: list[str]) -> list[tuple[str, str, str]]:
+        """Return [(url, source_pkg, reason)] for any URL matching known malicious campaign memory."""
+        if not urls:
+            return []
+        normed = sorted({u.strip().rstrip("/") for u in urls if u.strip()})
+        if not normed:
+            return []
+        placeholders = ",".join("?" for _ in normed)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT verdict, COUNT(*) AS cnt FROM scanned_packages WHERE ecosystem = ? GROUP BY verdict",
-                (ecosystem,),
+                f"SELECT url, source_pkg, reason FROM campaign_endpoints WHERE url IN ({placeholders})",
+                normed,
             ).fetchall()
+        return [(str(r["url"]), str(r["source_pkg"]), str(r["reason"])) for r in rows]
+
+    def count_scanned_by_verdict(self, *, ecosystem: str | None = "npm") -> dict[str, int]:
+        """Return exact all-time counts grouped by verdict without row limits."""
+        with self._connect() as conn:
+            if ecosystem is None:
+                rows = conn.execute(
+                    "SELECT verdict, COUNT(*) AS cnt FROM scanned_packages GROUP BY verdict"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT verdict, COUNT(*) AS cnt FROM scanned_packages WHERE ecosystem = ? GROUP BY verdict",
+                    (ecosystem,),
+                ).fetchall()
         return {str(r["verdict"]): int(r["cnt"]) for r in rows}
 
     def get_osv_vuln(

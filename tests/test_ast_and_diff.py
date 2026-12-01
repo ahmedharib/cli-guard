@@ -163,3 +163,24 @@ def test_tarball_unpack_safe_and_rejects_path_traversal() -> None:
     bad_tgz = _make_tgz({"../../etc/evil.js": b"bad"})
     with pytest.raises(RegistryError, match="path traversal"):
         unpack_tarball_bytes(bad_tgz)
+
+
+def test_version_diff_ignores_renamed_hashed_chunk_with_same_capabilities() -> None:
+    prev_pkg = json.dumps({"name": "my-cli", "version": "1.0.0"})
+    chunk_code = "const fn = Function('return 1');\nconst r = require('child_process');\n"
+    prev_archive = InMemoryArchive(
+        text_files={"package.json": prev_pkg, "dist/chunk-AAA111.js": chunk_code},
+        file_sizes={"package.json": len(prev_pkg), "dist/chunk-AAA111.js": len(chunk_code)},
+    )
+
+    cur_pkg = json.dumps({"name": "my-cli", "version": "1.0.1"})
+    cur_archive = InMemoryArchive(
+        text_files={"package.json": cur_pkg, "dist/chunk-BBB222.js": chunk_code},
+        file_sizes={"package.json": len(cur_pkg), "dist/chunk-BBB222.js": len(chunk_code)},
+    )
+    meta = PackageMetadata(name="my-cli", version="1.0.1", previous_version="1.0.0")
+    cur_caps = scan_npm_archive(meta, cur_archive)
+    diff = compute_npm_version_diff(meta, cur_archive, cur_caps, prev_archive)
+
+    assert "dist/chunk-BBB222.js" in diff.added_files
+    assert diff.new_capabilities == []

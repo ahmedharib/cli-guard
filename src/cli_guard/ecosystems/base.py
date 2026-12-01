@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
+from cli_guard.core.deobfuscate import split_lines_lf
 from cli_guard.models import (
     CapabilitySummary,
     PackageMetadata,
@@ -23,7 +24,7 @@ class InMemoryArchive:
 
     @property
     def line_counts(self) -> dict[str, int]:
-        return {path: len(text.splitlines()) for path, text in self.text_files.items()}
+        return {path: len(split_lines_lf(text)) for path, text in self.text_files.items()}
 
 
 class EcosystemAdapter(ABC):

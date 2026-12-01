@@ -27,7 +27,7 @@ from cli_guard.monitor.ground_truth import (
     classify_outcome,
     run_ground_truth_verification,
 )
-from cli_guard.monitor.npm_feed import pick_new_versions_to_scan
+from cli_guard.monitor.npm_feed import _is_routine_benign_bump, pick_new_versions_to_scan
 
 
 def test_salted_commit_reveal_and_showcase_storage(tmp_path: Path) -> None:
@@ -253,3 +253,48 @@ def test_ground_truth_classification_and_retrospective_report(
     assert saved["finding_id"] in gt["auto_revealed_finding_ids"]
     assert Path(gt["markdown_report_path"]).exists()
     assert Path(gt["json_report_path"]).exists()
+
+
+def test_routine_benign_bump_fast_path() -> None:
+    from cli_guard.models import VersionDiff
+
+    meta = PackageMetadata(name="demo-lib", version="1.0.1", previous_version="1.0.0")
+    doc_diff = VersionDiff(
+        previous_version="1.0.0",
+        current_version="1.0.1",
+        modified_files=["package.json", "README.md"],
+    )
+    rep_doc = FinalReport(
+        ecosystem="npm",
+        name="demo-lib",
+        version="1.0.1",
+        verdict=VerdictLabel.SUSPICIOUS,
+        risk_score=50,
+        static_report=StaticAnalysisReport(metadata=meta, version_diff=doc_diff, risk_score=50),
+    )
+    assert _is_routine_benign_bump(rep_doc) is True
+
+    code_diff = VersionDiff(
+        previous_version="1.0.0",
+        current_version="1.0.1",
+        modified_files=["package.json", "index.js"],
+    )
+    rep_code = FinalReport(
+        ecosystem="npm",
+        name="demo-lib",
+        version="1.0.1",
+        verdict=VerdictLabel.SUSPICIOUS,
+        risk_score=50,
+        static_report=StaticAnalysisReport(metadata=meta, version_diff=code_diff, risk_score=50),
+    )
+    assert _is_routine_benign_bump(rep_code) is False
+
+
+def test_daily_llm_budget_enforces_hard_cap(tmp_path: Path) -> None:
+    cache = VerdictCache(tmp_path / "cache.sqlite3")
+    assert cache.try_consume_daily_llm_budget("2026-11-24", 2) == (True, 1)
+    assert cache.try_consume_daily_llm_budget("2026-11-24", 2) == (True, 2)
+    assert cache.try_consume_daily_llm_budget("2026-11-24", 2) == (False, 2)
+    assert cache.get_daily_llm_count("2026-11-24") == 2
+    # New UTC day resets cleanly
+    assert cache.try_consume_daily_llm_budget("2026-11-25", 2) == (True, 1)

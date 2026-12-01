@@ -6,6 +6,7 @@ import difflib
 import json
 
 from cli_guard.core.advisories import is_shared_ci_publisher
+from cli_guard.core.deobfuscate import split_lines_lf
 from cli_guard.ecosystems.base import InMemoryArchive
 from cli_guard.ecosystems.npm.ast_scanner import INSTALL_HOOK_NAMES, scan_npm_archive
 from cli_guard.models import (
@@ -73,16 +74,21 @@ def compute_npm_version_diff(
         elif prev_scripts[k] != cur_cmd:
             modified_scripts[k] = (prev_scripts[k], cur_cmd)
 
-    # AST capability delta: identify (kind, symbol, file) capabilities newly introduced
-    prev_sig_set = {(f.kind, f.symbol, f.file) for f in prev_caps.findings}
+    # AST capability delta: ignore identical (kind, symbol) already present in previous version
+    # (prevents Vite/esbuild content-hashed chunk renames like `dist/chunk-XYZ.js` from inflating risk)
+    prev_kind_sym_set = {(f.kind, f.symbol) for f in prev_caps.findings}
     prev_kind_set = {f.kind for f in prev_caps.findings}
 
     new_capabilities: list[CapabilityFinding] = []
     for f in current_caps.findings:
-        sig = (f.kind, f.symbol, f.file)
-        if sig not in prev_sig_set:
-            # Prioritize genuinely new capability classes or new files/install hooks
-            if f.kind not in prev_kind_set or f.file in added_files or f.file in modified_files or f.file == "package.json":
+        if (f.kind, f.symbol) not in prev_kind_sym_set:
+            if (
+                f.kind not in prev_kind_set
+                or f.file in added_files
+                or f.file in modified_files
+                or f.file == "package.json"
+                or "install" in f.reachable_from
+            ):
                 new_capabilities.append(f)
 
     # Provenance & maintainer takeover detection (respecting shared CI publisher safeguards)
@@ -124,8 +130,8 @@ def compute_npm_version_diff(
             continue
         diff_lines = list(
             difflib.unified_diff(
-                prev_txt.splitlines(),
-                cur_txt.splitlines(),
+                split_lines_lf(prev_txt),
+                split_lines_lf(cur_txt),
                 fromfile=f"a/{path}",
                 tofile=f"b/{path}",
                 n=2,

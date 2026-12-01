@@ -108,16 +108,18 @@ class OpenAICompatProvider(LLMProvider):
                     payload.pop("response_format", None)
                     resp = client.post(url, headers=headers, json=payload)
                 # Reasoning models (e.g. Meta Muse Spark) count reasoning_tokens toward max_tokens;
-                # if finish_reason=='length' with empty content & no tool calls, retry with higher cap.
+                # if finish_reason=='length' with empty output OR truncated JSON, retry once with higher cap.
                 if resp.status_code == 200:
                     probe = resp.json()
                     ch0 = (probe.get("choices") or [{}])[0]
                     msg0 = ch0.get("message") or {}
-                    if (
+                    truncated_json = json_mode and ch0.get("finish_reason") == "length"
+                    empty_truncated = (
                         ch0.get("finish_reason") == "length"
                         and not (msg0.get("content") or "")
                         and not (msg0.get("tool_calls") or [])
-                    ):
+                    )
+                    if truncated_json or empty_truncated:
                         payload["max_tokens"] = max(max_tokens * 2, 4096)
                         resp = client.post(url, headers=headers, json=payload)
         except httpx.HTTPError as exc:

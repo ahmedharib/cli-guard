@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 
 SHIM_TARGETS: tuple[str, ...] = ("npm", "npx", "pnpm", "yarn", "bun", "bunx")
+PYPI_SHIM_TARGETS: tuple[str, ...] = ("pip", "pip3", "pipx", "uv", "uvx", "poetry")
+ALL_SHIM_TARGETS: tuple[str, ...] = SHIM_TARGETS + PYPI_SHIM_TARGETS
 
 
 def _normalize_dir(path: Path | str) -> str:

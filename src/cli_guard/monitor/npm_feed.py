@@ -30,6 +30,64 @@ REPLICATE_BASE_URL = "https://replicate.npmjs.com"
 SECURITY_PLACEHOLDER_VERSIONS: frozenset[str] = frozenset(
     {"0.0.1-security", "0.0.0-security"}
 )
+_NON_EXEC_FILE_SUFFIXES: tuple[str, ...] = (
+    ".md",
+    ".txt",
+    ".map",
+    ".d.ts",
+    ".d.mts",
+    ".d.cts",
+    ".css",
+    ".scss",
+    ".less",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".woff",
+    ".woff2",
+)
+
+
+def _is_non_exec_path(path: str) -> bool:
+    low = path.lower().lstrip("./")
+    base = low.rsplit("/", 1)[-1]
+    if low == "package.json" or base.startswith(("license", "notice", "changelog", "readme")):
+        return True
+    return low.endswith(_NON_EXEC_FILE_SUFFIXES)
+
+
+def _is_routine_benign_bump(report: FinalReport) -> bool:
+    """True when version diff shows a routine bump with zero new risky signals (safe to skip LLM)."""
+    sr = report.static_report
+    if sr is None or sr.version_diff is None:
+        return False
+    vd = sr.version_diff
+    if (
+        sr.deterministic_block
+        or sr.advisories
+        or sr.typosquat_targets
+        or sr.phantom_dependencies
+        or vd.added_scripts
+        or vd.modified_scripts
+        or vd.new_capabilities
+        or vd.provenance_dropped
+        or vd.maintainer_changed
+    ):
+        return False
+    changed = vd.added_files + vd.modified_files
+    if all(_is_non_exec_path(p) for p in changed):
+        return True
+    if (
+        sr.metadata.has_provenance
+        and sr.metadata.previous_has_provenance
+        and not sr.capabilities.has_invisible_unicode
+        and not sr.capabilities.has_prompt_injection_pattern
+    ):
+        return True
+    return False
 
 
 def _parse_npm_time(raw: str | None) -> datetime | None:
@@ -76,6 +134,7 @@ class MonitorStats:
     malicious_count: int = 0
     llm_escalations: int = 0
     llm_skipped_rate_limit: int = 0
+    llm_skipped_daily_cap: int = 0
     ots_upgraded_count: int = 0
     ledger_pushes: int = 0
     openssf_prs_opened: int = 0
@@ -171,8 +230,10 @@ class LiveNpmMonitor:
         self,
         *,
         settings: Settings,
-        min_llm_risk: int = 40,
+        min_llm_risk: int = 45,
         max_llm_rpm: int = 10,
+        max_llm_daily: int = 200,
+        triage_only: bool = False,
         workers: int = 8,
         stamp_bitcoin: bool = True,
         auto_upgrade_ots: bool = True,
@@ -190,6 +251,8 @@ class LiveNpmMonitor:
     ) -> None:
         self.settings = settings
         self.min_llm_risk = min_llm_risk
+        self.max_llm_daily = max(0, max_llm_daily)
+        self.triage_only = triage_only
         self.workers = max(1, min(32, workers))
         self.stamp_bitcoin = stamp_bitcoin
         self.auto_upgrade_ots = auto_upgrade_ots
@@ -214,6 +277,7 @@ class LiveNpmMonitor:
         self._checked_startup_lag = False
         self._last_ots_upgrade_ts: float = 0.0
         self._last_truth_check_ts: float = 0.0
+        self._daily_cap_warned_day: str = ""
         self._state_lock = threading.Lock()
 
         self.cache = VerdictCache(settings.cache_db_path)
@@ -423,8 +487,11 @@ class LiveNpmMonitor:
         worker_adapter = NpmAdapter(self.settings, registry=worker_registry)
         custom_settings = replace(
             self.settings,
+            # Every package on the live _changes stream is newly published; disable +15 cooldown
+            # inflation during live monitoring so LLM budget focuses on real static/diff signals.
+            cooldown_hours=0.0,
             triage_risk_threshold=self.min_llm_risk,
-            investigator_risk_threshold=max(self.min_llm_risk + 15, 55),
+            investigator_risk_threshold=max(self.min_llm_risk + 15, 60),
         )
         static_pipe = SecurityPipeline(
             settings=custom_settings,
@@ -470,30 +537,68 @@ class LiveNpmMonitor:
                     scan_source="monitor",
                 )
 
+                if (
+                    report.verdict == VerdictLabel.SUSPICIOUS
+                    and _is_routine_benign_bump(report)
+                ):
+                    prev_ver = (
+                        report.static_report.version_diff.previous_version
+                        if report.static_report and report.static_report.version_diff
+                        else "previous"
+                    )
+                    report = report.model_copy(
+                        update={
+                            "verdict": VerdictLabel.BENIGN,
+                            "summary": (
+                                f"Routine update from {prev_ver} with no new risky "
+                                "capabilities, scripts, or maintainer/provenance anomalies."
+                            ),
+                        }
+                    )
+
                 needs_llm = (
                     enable_llm
                     and self.llm_provider is not None
+                    and report.verdict != VerdictLabel.BENIGN
                     and not (report.static_report and report.static_report.deterministic_block)
                     and report.risk_score >= self.min_llm_risk
                 )
                 rate_limited_llm = False
+                daily_capped_llm = False
                 if needs_llm:
-                    if self.llm_limiter.allow():
-                        with self._state_lock:
-                            stats.llm_escalations += 1
-                        report = llm_pipe.evaluate(
-                            spec,
-                            use_cache=False,
-                            write_cache=True,
-                            record_scan=False,
-                            enable_diff=True,
-                            enable_llm=True,
-                            scan_source="monitor",
-                        )
-                    else:
+                    day_utc = datetime.now(UTC).strftime("%Y-%m-%d")
+                    if not self.llm_limiter.allow():
                         rate_limited_llm = True
                         with self._state_lock:
                             stats.llm_skipped_rate_limit += 1
+                    else:
+                        allowed_daily, _ = self.cache.try_consume_daily_llm_budget(
+                            day_utc, self.max_llm_daily
+                        )
+                        if allowed_daily:
+                            with self._state_lock:
+                                stats.llm_escalations += 1
+                            report = llm_pipe.evaluate(
+                                spec,
+                                use_cache=False,
+                                write_cache=True,
+                                record_scan=False,
+                                enable_diff=True,
+                                enable_llm=True,
+                                triage_only=self.triage_only,
+                                scan_source="monitor",
+                            )
+                        else:
+                            daily_capped_llm = True
+                            with self._state_lock:
+                                stats.llm_skipped_daily_cap += 1
+                                if self._daily_cap_warned_day != day_utc:
+                                    self._daily_cap_warned_day = day_utc
+                                    self._log_event(
+                                        "warning",
+                                        f"[yellow]Daily LLM cap ({self.max_llm_daily}/day) reached for {day_utc}; continuing Layer 0+1 static scan only.[/yellow]",
+                                        on_event=on_event,
+                                    )
                 elif not report.from_cache:
                     # Final deterministic/benign verdict (no pending LLM escalation): safe to cache
                     self.cache.put(report)
@@ -526,11 +631,16 @@ class LiveNpmMonitor:
                                 "ots_status": saved["ots_status"],
                             }
                         )
+                        cap_note = (
+                            ", static-only: daily LLM cap"
+                            if daily_capped_llm
+                            else (", static-only: RPM cap" if rate_limited_llm else "")
+                        )
                         self._log_event(
                             "alert" if report.verdict == VerdictLabel.MALICIOUS else "warning",
                             f"FLAGGED {report.verdict.value.upper()} "
                             f"{report.name}@{report.version} (risk={report.risk_score}"
-                            f"{', static-only: RPM cap' if rate_limited_llm else ''}) -> "
+                            f"{cap_note}) -> "
                             f"commit={saved['commitment_sha256'][:12]}... ots={saved['ots_status']}",
                             extra={
                                 "finding_id": finding_id,

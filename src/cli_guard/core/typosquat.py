@@ -17,6 +17,85 @@ _HOMOGLYPH_TABLE = str.maketrans(
 
 _COMMON_SUFFIXES = ("-js", ".js", "js", "-node", "-cli", "-core", "-utils", "-sdk")
 
+# Generic subpackage names commonly shared across legitimate `@org/<name>` monorepos
+_GENERIC_SCOPED_BASENAMES: frozenset[str] = frozenset(
+    {
+        "react",
+        "react-dom",
+        "react-native",
+        "react-router",
+        "next",
+        "vue",
+        "nuxt",
+        "svelte",
+        "angular",
+        "graphql",
+        "typescript",
+        "eslint",
+        "prettier",
+        "webpack",
+        "vite",
+        "vitest",
+        "rollup",
+        "esbuild",
+        "babel",
+        "express",
+        "fastify",
+        "koa",
+        "nest",
+        "prisma",
+        "drizzle",
+        "tailwind",
+        "tailwindcss",
+        "storybook",
+        "jest",
+        "mocha",
+        "cypress",
+        "playwright",
+        "cli",
+        "core",
+        "client",
+        "server",
+        "sdk",
+        "utils",
+        "types",
+        "config",
+        "ui",
+        "web",
+        "app",
+        "node",
+        "common",
+        "shared",
+        "runtime",
+        "icons",
+        "theme",
+        "components",
+        "hooks",
+        "store",
+        "router",
+        "logger",
+        "auth",
+        "db",
+        "api",
+        "http",
+        "fetch",
+        "axios",
+        "ws",
+        "pino",
+        "debug",
+        "dotenv",
+        "zod",
+        "yup",
+        "joi",
+        "yaml",
+        "toml",
+        "markdown",
+        "crypto",
+        "colors",
+        "chalk",
+    }
+)
+
 
 def damerau_levenshtein(a: str, b: str) -> int:
     """Compute optimal string alignment (Damerau-Levenshtein) edit distance."""
@@ -68,7 +147,8 @@ def find_typosquat_targets(
     if raw in pop_set:
         return []
 
-    bare = raw.split("/", 1)[1] if raw.startswith("@") and "/" in raw else raw
+    is_scoped = raw.startswith("@") and "/" in raw
+    bare = raw.split("/", 1)[1] if is_scoped else raw
     if len(bare) < 4:
         return []
 
@@ -76,13 +156,28 @@ def find_typosquat_targets(
     matches: list[tuple[int, str]] = []
 
     for target in pop_set:
-        t_bare = target.split("/", 1)[1] if target.startswith("@") and "/" in target else target
+        t_scoped = target.startswith("@") and "/" in target
+        t_bare = target.split("/", 1)[1] if t_scoped else target
         if len(t_bare) < 4:
             continue
 
-        # Exact match after stripping scope (e.g., @evil/lodash vs lodash)
-        if bare == t_bare and raw != target:
-            matches.append((0, target))
+        # Scoped popular targets (e.g. @angular/core, @apollo/client): only compare full scoped names
+        # so unrelated orgs (@myorg/client, @myorg/core) don't false-flag.
+        if t_scoped:
+            if not is_scoped:
+                continue
+            dist = damerau_levenshtein(raw, target)
+            if 1 <= dist <= 2:
+                matches.append((dist, target))
+            continue
+
+        # Scoped candidate vs unscoped popular target (e.g. @evilscope/lodash vs lodash):
+        # skip generic ecosystem subpackage names (@org/react, @org/graphql) and fuzzy distances
+        if is_scoped:
+            if bare in _GENERIC_SCOPED_BASENAMES:
+                continue
+            if bare == t_bare:
+                matches.append((0, target))
             continue
 
         # Exact match after stripping separators or homoglyphs (e.g., 1odash, react_dom)

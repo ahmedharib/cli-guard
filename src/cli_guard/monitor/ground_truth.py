@@ -125,6 +125,54 @@ def check_npm_official_status(
     )
 
 
+def check_pypi_official_status(
+    name: str,
+    version: str,
+    *,
+    registry_url: str = "https://pypi.org",
+    timeout: float = 12.0,
+) -> NpmOfficialStatus:
+    """Query official PyPI JSON API to check if a package/version is live, yanked, or removed (404)."""
+    encoded = quote(name, safe="")
+    url = f"{registry_url.rstrip('/')}/pypi/{encoded}/json"
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            resp = client.get(url, headers={"Accept": "application/json"})
+    except httpx.HTTPError as exc:
+        return NpmOfficialStatus(state="error", reason=f"HTTP error: {exc}")
+
+    if resp.status_code == 404:
+        return NpmOfficialStatus(
+            state="removed_404",
+            reason="Package returns HTTP 404 on official PyPI (deleted/taken down).",
+        )
+    if resp.status_code >= 400:
+        return NpmOfficialStatus(state="error", reason=f"PyPI HTTP {resp.status_code}")
+
+    doc = resp.json()
+    releases = doc.get("releases") or {}
+    latest = str((doc.get("info") or {}).get("version") or "")
+    files = releases.get(version)
+    if not files:
+        return NpmOfficialStatus(
+            state="version_removed",
+            reason=f"Version `{version}` no longer present on PyPI (latest={latest}).",
+            latest_version=latest,
+        )
+    if all(bool(f.get("yanked")) for f in files):
+        reason = str(files[0].get("yanked_reason") or "Version yanked on PyPI.")
+        return NpmOfficialStatus(
+            state="unpublished",
+            reason=f"PyPI version yanked: {reason}",
+            latest_version=latest,
+        )
+    return NpmOfficialStatus(
+        state="live",
+        reason="Version still live on official PyPI.",
+        latest_version=latest,
+    )
+
+
 def fetch_osv_published_time(
     vuln_id: str,
     *,
@@ -199,23 +247,24 @@ def run_ground_truth_verification(
         else None
     )
     scanned_rows = cache.list_scanned_packages(
-        ecosystem="npm",
+        ecosystem=None,
         verdicts=verdicts_filter,
         limit=limit,
     )
 
     # Include any saved findings not yet in scanned_packages (e.g. imported findings)
-    seen_keys = {(r["name"], r["version"]) for r in scanned_rows}
+    seen_keys = {(r.get("ecosystem", "npm"), r["name"], r["version"]) for r in scanned_rows}
     for fdata in ledger.list_findings():
         rep = fdata.get("report") or {}
-        key = (rep.get("name", ""), rep.get("version", ""))
-        if key[0] and key[1] and key not in seen_keys:
+        eco = str(rep.get("ecosystem") or "npm").lower()
+        key = (eco, rep.get("name", ""), rep.get("version", ""))
+        if key[1] and key[2] and key not in seen_keys:
             seen_keys.add(key)
             scanned_rows.append(
                 {
-                    "ecosystem": rep.get("ecosystem", "npm"),
-                    "name": key[0],
-                    "version": key[1],
+                    "ecosystem": eco,
+                    "name": key[1],
+                    "version": key[2],
                     "integrity": rep.get("integrity", ""),
                     "published_at": "",
                     "scanned_at": fdata.get("detected_at_utc", ""),
@@ -234,7 +283,7 @@ def run_ground_truth_verification(
     ledger_by_id = {e.get("finding_id"): e for e in ledger.list_ledger_entries()}
 
     # Batch query OSV across all scanned packages
-    osv_queries = [("npm", r["name"], r["version"]) for r in scanned_rows]
+    osv_queries = [(r.get("ecosystem", "npm"), r["name"], r["version"]) for r in scanned_rows]
     osv_map = advisories.query_batch(osv_queries)
     osv_time_cache: dict[str, str | None] = {}
 
@@ -252,18 +301,27 @@ def run_ground_truth_verification(
     revealed_ids: list[str] = []
 
     for row in scanned_rows:
+        eco = str(row.get("ecosystem") or "npm").lower()
         name = row["name"]
         version = row["version"]
         fid = row.get("finding_id") or ""
-        osv_hits = [a for a in osv_map.get(("npm", name, version), []) if a.is_malware]
+        osv_hits = [a for a in osv_map.get((eco, name, version), []) if a.is_malware]
         osv_ids = [a.id for a in osv_hits]
 
-        npm_st = check_npm_official_status(
-            name,
-            version,
-            registry_url=settings.npm_registry_url,
-            timeout=min(12.0, settings.http_timeout_seconds),
-        )
+        if eco == "pypi":
+            npm_st = check_pypi_official_status(
+                name,
+                version,
+                registry_url=settings.pypi_registry_url,
+                timeout=min(12.0, settings.http_timeout_seconds),
+            )
+        else:
+            npm_st = check_npm_official_status(
+                name,
+                version,
+                registry_url=settings.npm_registry_url,
+                timeout=min(12.0, settings.http_timeout_seconds),
+            )
 
         # Hard confirmation requires OSV MAL-* OR official npm `0.0.1-security` holding.
         # Plain author unpublishes / 404s stay `REMOVED_UNCONFIRMED` (never auto-revealed as malware).

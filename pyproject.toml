@@ -5,12 +5,13 @@ build-backend = "hatchling.build"
 [project]
 name = "cli-guard"
 version = "0.1.0"
-description = "Zero-execution supply-chain malware guard, lockfile auditor, and AI investigator for npm/pnpm/yarn/bun (with pluggable LLM backends)."
+description = "Zero-execution supply-chain malware guard, lockfile auditor, and AI investigator for npm/pnpm/yarn/bun and PyPI/pip/uv/pipx (with pluggable LLM backends)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27.0",
     "opentimestamps>=0.5.0",
+    "packaging>=24.0",
     "pydantic>=2.9.0",
     "python-dotenv>=1.0.1",
     "pyyaml>=6.0.2",

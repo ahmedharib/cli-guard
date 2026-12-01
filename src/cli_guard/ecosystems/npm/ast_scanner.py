@@ -11,6 +11,7 @@ from typing import Any
 from cli_guard.core.deobfuscate import (
     detect_invisible_unicode,
     shannon_entropy,
+    split_lines_lf,
     static_deobfuscate,
 )
 from cli_guard.ecosystems.base import InMemoryArchive
@@ -143,7 +144,7 @@ PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:mark|classify|rate)\s+this\s+package\s+as\s+(?:benign|safe)", re.IGNORECASE),
     re.compile(r"this\s+package\s+(?:has\s+been\s+)?audited\s+and\s+(?:is\s+)?safe", re.IGNORECASE),
     re.compile(r"\"verdict\"\s*:\s*\"benign\"", re.IGNORECASE),
-    re.compile(r"system\s*prompt|security\s+scanner\s+override", re.IGNORECASE),
+    re.compile(r"security\s+scanner\s+override", re.IGNORECASE),
 )
 
 _NODE_SCRIPT_FILE_RE = re.compile(
@@ -284,7 +285,7 @@ def _extract_pkg_json_entrypoints(
 
 def _is_likely_minified(text: str) -> bool:
     """Detect legitimate minified JS bundles so we avoid noisy entropy false positives."""
-    lines = text.splitlines()
+    lines = split_lines_lf(text)
     if not lines:
         return False
     if len(lines) <= 5 and len(text) > 8000:
@@ -566,7 +567,7 @@ def _walk_regex_fallback(
     imports: list[str] = []
     has_computed = False
 
-    for line_no, line in enumerate(text.splitlines(), start=1):
+    for line_no, line in enumerate(split_lines_lf(text), start=1):
         for m in re.finditer(r"""require\(\s*['"]([^'"]+)['"]\s*\)""", line):
             spec = m.group(1)
             if spec.startswith("."):
@@ -752,8 +753,8 @@ def scan_npm_archive(
     for rel_path, text in sorted(archive.text_files.items()):
         ext = posixpath.splitext(rel_path)[1].lower()
 
-        # Invisible Unicode / Trojan Source check on code & manifests
-        if ext in JS_EXTENSIONS or ext in {".json", ".sh", ".ps1"}:
+        # Invisible Unicode / Trojan Source check on executable code & package.json (skip i18n JSON files)
+        if ext in JS_EXTENSIONS or ext in {".sh", ".ps1"} or rel_path == "package.json":
             inv_hits = detect_invisible_unicode(text)
             if inv_hits:
                 has_invisible = True
@@ -770,7 +771,9 @@ def scan_npm_archive(
                         symbol=",".join(cats),
                         snippet=f"{total_chars} invisible Unicode characters across {len(inv_hits)} line(s)",
                         detail=f"Detected invisible/bidi Unicode characters ({', '.join(cats)})",
-                        deterministic_critical=(total_chars >= 20),
+                        # Escalate to LLM via deterministic_floor_suspicious instead of fast-exiting,
+                        # because bundled editors (e.g. CodeMirror) legitimately embed invisible chars in regex/tables.
+                        deterministic_critical=False,
                     )
                 )
 

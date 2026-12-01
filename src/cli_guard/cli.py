@@ -32,6 +32,7 @@ from cli_guard.dashboard.server import (
     create_dashboard_server,
     export_static_dashboard,
 )
+from cli_guard.ecosystems.base import EcosystemAdapter
 from cli_guard.ecosystems.npm.command_parser import parse_package_manager_command
 from cli_guard.ecosystems.npm.installed import (
     scan_global_npm_packages,
@@ -42,11 +43,16 @@ from cli_guard.ecosystems.npm.npmrc import NpmrcConfig
 from cli_guard.ecosystems.npm.registry import RegistryError
 from cli_guard.ecosystems.npm.resolver import NpmAdapter
 from cli_guard.ecosystems.npm.shims import (
+    ALL_SHIM_TARGETS,
     SHIM_TARGETS,
     build_guarded_env,
     find_real_executable,
     install_shims,
 )
+from cli_guard.ecosystems.pypi.command_parser import PYPI_MANAGERS, parse_pypi_manager_command
+from cli_guard.ecosystems.pypi.lockfile import discover_and_parse_pypi_lockfiles
+from cli_guard.ecosystems.pypi.resolver import PyPIAdapter
+from cli_guard.monitor.pypi_feed import LivePyPIMonitor
 from cli_guard.ledger.bitcoin_ots import inspect_ots_file
 from cli_guard.ledger.github_sync import (
     GitHubSyncError,
@@ -91,13 +97,23 @@ def _verdict_style(verdict: VerdictLabel) -> str:
     return "bold green"
 
 
+def _resolve_ecosystem(package: str, explicit: str | None) -> str:
+    if package.strip().lower().startswith("pypi:"):
+        return "pypi"
+    if explicit and explicit.strip():
+        val = explicit.strip().lower()
+        return "pypi" if val in {"pypi", "pip", "python"} else "npm"
+    return "npm"
+
+
 def _build_runtime(
     *,
+    ecosystem: str = "npm",
     provider: str | None = None,
     model: str | None = None,
     base_url: str | None = None,
     env_file: Path | None = None,
-) -> tuple[Settings, VerdictCache, AdvisoryClient, NpmAdapter, SecurityPipeline]:
+) -> tuple[Settings, VerdictCache, AdvisoryClient, EcosystemAdapter, SecurityPipeline]:
     settings = Settings.from_env(
         provider=provider,
         model=model,
@@ -110,7 +126,8 @@ def _build_runtime(
         cache=cache,
         timeout=min(15.0, settings.http_timeout_seconds),
     )
-    adapter = NpmAdapter(settings)
+    eco = ecosystem.strip().lower()
+    adapter: EcosystemAdapter = PyPIAdapter(settings) if eco in {"pypi", "pip", "python"} else NpmAdapter(settings)
     llm_provider = create_provider(settings)
     pipeline = SecurityPipeline(
         settings=settings,
@@ -311,7 +328,8 @@ def cmd_config_set(
 
 @app.command("check")
 def cmd_check(
-    package: Annotated[str, typer.Argument(help="npm package spec (e.g. lodash@4.17.21, @scope/pkg)")],
+    package: Annotated[str, typer.Argument(help="Package spec (e.g. lodash@4.17.21, @scope/pkg, or pypi:requests==2.32.3)")],
+    ecosystem: Annotated[str | None, typer.Option("--ecosystem", "-e", help="Ecosystem: npm | pypi (auto-detected if prefixed with pypi:)")] = None,
     provider: Annotated[str | None, typer.Option("--provider", "-p", help="LLM provider preset (meta, openai, anthropic, gemini, ollama, custom)")] = None,
     model: Annotated[str | None, typer.Option("--model", "-m", help="Override model ID")] = None,
     base_url: Annotated[str | None, typer.Option("--base-url", help="Override OpenAI-compatible base URL")] = None,
@@ -319,14 +337,15 @@ def cmd_check(
     no_llm: Annotated[bool, typer.Option("--no-llm", help="Run Layer 0 + Layer 1 static analysis only")] = False,
     no_diff: Annotated[bool, typer.Option("--no-diff", help="Skip fetching previous version for diffing")] = False,
     no_cache: Annotated[bool, typer.Option("--no-cache", help="Bypass SQLite verdict cache")] = False,
-    as_exec: Annotated[bool, typer.Option("--exec", help="Treat package as immediate `npx`/`dlx`/`bunx` bin execution target")] = False,
+    as_exec: Annotated[bool, typer.Option("--exec", help="Treat package as immediate CLI execution target (`npx`/`dlx`/`bunx`/`pipx`/`uvx`)")] = False,
     stamp_bitcoin: Annotated[bool, typer.Option("--stamp-bitcoin", help="Anchor salted finding hash in Bitcoin via OpenTimestamps if flagged")] = False,
     json_out: Annotated[bool, typer.Option("--json", help="Emit raw JSON report")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
 ) -> None:
-    """Run the 4-layer zero-execution security check on an npm package."""
+    """Run the 4-layer zero-execution security check on an npm or PyPI package."""
+    eco = _resolve_ecosystem(package, ecosystem)
     settings, cache, _, adapter, pipeline = _build_runtime(
-        provider=provider, model=model, base_url=base_url, env_file=env_file
+        ecosystem=eco, provider=provider, model=model, base_url=base_url, env_file=env_file
     )
     try:
         spec = adapter.parse_spec(package, is_exec_target=as_exec)
@@ -360,7 +379,8 @@ def cmd_check(
 
 @app.command("investigate")
 def cmd_investigate(
-    package: Annotated[str, typer.Argument(help="npm package spec (e.g. pkg@1.0.0)")],
+    package: Annotated[str, typer.Argument(help="Package spec (e.g. pkg@1.0.0 or pypi:requests==2.32.3)")],
+    ecosystem: Annotated[str | None, typer.Option("--ecosystem", "-e", help="Ecosystem: npm | pypi (auto-detected if prefixed with pypi:)")] = None,
     provider: Annotated[str | None, typer.Option("--provider", "-p")] = None,
     model: Annotated[str | None, typer.Option("--model", "-m")] = None,
     base_url: Annotated[str | None, typer.Option("--base-url")] = None,
@@ -369,8 +389,9 @@ def cmd_investigate(
     json_out: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Run the multi-turn Investigator Agent (Layer 3) with read-only AST/diff/deobfuscation tools."""
+    eco = _resolve_ecosystem(package, ecosystem)
     settings, cache, _, adapter, pipeline = _build_runtime(
-        provider=provider, model=model, base_url=base_url, env_file=env_file
+        ecosystem=eco, provider=provider, model=model, base_url=base_url, env_file=env_file
     )
     if pipeline.llm_provider is None:
         err_console.print(
@@ -412,11 +433,12 @@ def cmd_investigate(
 @app.command("audit")
 def cmd_audit(
     path: Annotated[Path, typer.Argument(help="Project directory or lockfile path")] = Path("."),
+    ecosystem: Annotated[str, typer.Option("--ecosystem", "-e", help="Ecosystem: all | npm | pypi")] = "all",
     installed: Annotated[bool, typer.Option("--installed", help="Security-audit installed packages in `node_modules/` (works even without a lockfile)")] = False,
     global_npm: Annotated[bool, typer.Option("--global", "-g", help="Security-audit globally installed `npm -g` packages")] = False,
     json_out: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Audit lockfiles and/or installed npm packages against OSV/OpenSSF malware advisories & poisoned origins."""
+    """Audit npm and Python lockfiles/requirements and/or installed packages against OSV/OpenSSF malware advisories."""
     settings, _, advisories, _, _ = _build_runtime()
 
     if installed or global_npm:
@@ -501,25 +523,44 @@ def cmd_audit(
             raise typer.Exit(code=1)
         return
 
-    lockfiles, locked_pkgs = discover_and_parse_lockfiles(path)
+    eco_opt = ecosystem.strip().lower()
+    npm_lockfiles: list[Path] = []
+    npm_pkgs: list = []
+    pypi_lockfiles: list[Path] = []
+    pypi_pkgs: list = []
+
+    if path.is_file():
+        if eco_opt == "pypi" or path.name.endswith((".txt", ".toml")) or path.name in {"uv.lock", "poetry.lock", "Pipfile.lock"}:
+            pypi_lockfiles, pypi_pkgs = discover_and_parse_pypi_lockfiles(path)
+        else:
+            npm_lockfiles, npm_pkgs = discover_and_parse_lockfiles(path)
+    else:
+        if eco_opt in {"all", "npm"}:
+            npm_lockfiles, npm_pkgs = discover_and_parse_lockfiles(path)
+        if eco_opt in {"all", "pypi", "pip", "python"}:
+            pypi_lockfiles, pypi_pkgs = discover_and_parse_pypi_lockfiles(path)
+
+    lockfiles = [*npm_lockfiles, *pypi_lockfiles]
+    locked_items = [("npm", p) for p in npm_pkgs] + [("pypi", p) for p in pypi_pkgs]
     if not lockfiles:
         err_console.print(
             f"[yellow]No supported lockfile found in `{path}`[/yellow] "
-            "(expected package-lock.json, pnpm-lock.yaml, yarn.lock, or bun.lock)."
+            "(expected package-lock.json, pnpm-lock.yaml, yarn.lock, bun.lock, requirements.txt, uv.lock, poetry.lock, Pipfile.lock, or pylock.toml)."
         )
         raise typer.Exit(code=2)
 
-    queries = [("npm", pkg.name, pkg.version) for pkg in locked_pkgs]
+    queries = [(eco, pkg.name, pkg.version) for eco, pkg in locked_items if pkg.version != "*"]
     adv_map = advisories.query_batch(queries)
 
     malware_hits: list[dict] = []
     vuln_hits: list[dict] = []
     lockfile_warnings: list[dict] = []
 
-    for pkg in locked_pkgs:
-        matches = adv_map.get(("npm", pkg.name, pkg.version), [])
+    for eco, pkg in locked_items:
+        matches = adv_map.get((eco, pkg.name, pkg.version), [])
         for adv in matches:
             entry = {
+                "ecosystem": eco,
                 "package": f"{pkg.name}@{pkg.version}",
                 "lockfile": pkg.source_file,
                 "id": adv.id,
@@ -534,11 +575,14 @@ def cmd_audit(
         for warn in pkg.warnings:
             lockfile_warnings.append(
                 {
+                    "ecosystem": eco,
                     "package": f"{pkg.name}@{pkg.version}",
                     "lockfile": pkg.source_file,
                     "warning": warn,
                 }
             )
+
+    locked_pkgs = [pkg for _, pkg in locked_items]
 
     if json_out:
         print(
@@ -597,7 +641,7 @@ def cmd_guard_setup(
     api_key: Annotated[str | None, typer.Option("--api-key", help="Optional API key to save in ~/.cli-guard/.env")] = None,
     configure: Annotated[bool, typer.Option("--configure", "-c", help="Interactively choose an open-source local model or API provider")] = False,
 ) -> None:
-    """Install PATH shims for npm, npx, pnpm, yarn, bun, and bunx (and optionally configure model/API)."""
+    """Install PATH shims for npm/npx/pnpm/yarn/bun/bunx and pip/pip3/pipx/uv/uvx/poetry (and optionally configure model/API)."""
     settings = Settings.from_env()
     if configure or provider or model or base_url or api_key:
         cmd_config_set(
@@ -608,14 +652,14 @@ def cmd_guard_setup(
             interactive=configure and not provider,
         )
         settings = Settings.from_env()
-    written = install_shims(settings.shims_dir)
+    written = install_shims(settings.shims_dir, managers=ALL_SHIM_TARGETS)
     VerdictCache(settings.cache_db_path)
 
     tbl = Table(title="cli-guard Shims Installed")
     tbl.add_column("Tool", style="cyan")
     tbl.add_column("Shim Path")
     tbl.add_column("Real Binary Found")
-    for manager in SHIM_TARGETS:
+    for manager in ALL_SHIM_TARGETS:
         real_bin = find_real_executable(manager, settings.shims_dir)
         tbl.add_row(
             manager,
@@ -671,7 +715,7 @@ def cmd_guard_shell() -> None:
         "Type `exit` to leave the guarded shell."
     )
     if os.name == "nt":
-        shell_cmd = ["powershell", "-NoExit", "-Command", "Write-Host '[cli-guard] npm/npx/pnpm/yarn/bun protected' -ForegroundColor Green"]
+        shell_cmd = ["powershell", "-NoExit", "-Command", "Write-Host '[cli-guard] npm/npx/pnpm/yarn/bun & pip/pip3/pipx/uv/uvx/poetry protected' -ForegroundColor Green"]
     else:
         shell_bin = os.environ.get("SHELL", "/bin/sh")
         shell_cmd = [shell_bin]
@@ -686,10 +730,12 @@ def cmd_guard_shell() -> None:
 )
 def cmd_guard_intercept(
     ctx: typer.Context,
-    manager: Annotated[str, typer.Argument(help="Package manager name (npm, npx, pnpm, yarn, bun, bunx)")],
+    manager: Annotated[str, typer.Argument(help="Package manager name (npm, npx, pnpm, yarn, bun, bunx, pip, pip3, pipx, uv, uvx, poetry)")],
 ) -> None:
     """Internal shim hook: inspects packages before delegating to the real package manager."""
-    settings, cache, advisories, adapter, pipeline = _build_runtime()
+    is_pypi = manager.lower().strip() in PYPI_MANAGERS
+    eco = "pypi" if is_pypi else "npm"
+    settings, cache, advisories, adapter, pipeline = _build_runtime(ecosystem=eco)
     args = list(ctx.args)
     if args and args[0] == "--":
         args = args[1:]
@@ -704,26 +750,34 @@ def cmd_guard_intercept(
         proc = subprocess.run([real_bin, *args])
         raise typer.Exit(code=proc.returncode)
 
-    parsed = parse_package_manager_command(manager, args, cwd=Path.cwd())
+    parsed = (
+        parse_pypi_manager_command(manager, args, cwd=Path.cwd())
+        if is_pypi
+        else parse_package_manager_command(manager, args, cwd=Path.cwd())
+    )
     if parsed.action == "passthrough":
         proc = subprocess.run([real_bin, *args])
         raise typer.Exit(code=proc.returncode)
 
-    # Fast, exact lockfile audit when running bare `npm install` / `npm ci` / `pnpm i` / `yarn`
+    # Fast, exact lockfile audit when running bare `npm install` / `uv sync` / `poetry install`
     if parsed.use_project_manifest:
-        lockfiles, locked_pkgs = discover_and_parse_lockfiles(Path.cwd())
+        lockfiles, locked_pkgs = (
+            discover_and_parse_pypi_lockfiles(Path.cwd())
+            if is_pypi
+            else discover_and_parse_lockfiles(Path.cwd())
+        )
         if lockfiles and locked_pkgs:
             err_console.print(
                 f"[cyan][cli-guard][/cyan] Auditing {len(locked_pkgs)} locked package(s) from "
                 f"{', '.join(f.name for f in lockfiles)} before `{manager}`..."
             )
-            adv_map = advisories.query_batch([("npm", p.name, p.version) for p in locked_pkgs])
+            adv_map = advisories.query_batch([(eco, p.name, p.version) for p in locked_pkgs if p.version != "*"])
             mal_hits: list[str] = []
             warn_hits: list[str] = []
             for p in locked_pkgs:
-                if cache.is_allowlisted("npm", p.name, p.version):
+                if cache.is_allowlisted(eco, p.name, p.version):
                     continue
-                for adv in adv_map.get(("npm", p.name, p.version), []):
+                for adv in adv_map.get((eco, p.name, p.version), []):
                     if adv.is_malware:
                         mal_hits.append(f"{p.name}@{p.version} ({adv.id}: {adv.summary or 'malware'})")
                 for w in p.warnings:
@@ -972,10 +1026,13 @@ def cmd_guard_selftest() -> None:
 
 @monitor_app.command("start")
 def cmd_monitor_start(
-    interval: Annotated[float, typer.Option("--interval", help="Seconds between _changes polls")] = 5.0,
+    ecosystem: Annotated[str, typer.Option("--ecosystem", "-e", help="Registry feed ecosystem: npm | pypi")] = "npm",
+    interval: Annotated[float, typer.Option("--interval", help="Seconds between feed polls")] = 5.0,
     batch_limit: Annotated[int, typer.Option("--batch-limit", help="Max changes per poll")] = 50,
-    min_llm_risk: Annotated[int, typer.Option("--min-llm-risk", help="Escalate to LLM only when risk >= threshold")] = 30,
+    min_llm_risk: Annotated[int, typer.Option("--min-llm-risk", help="Escalate to LLM only when risk >= threshold")] = 45,
     max_llm_rpm: Annotated[int, typer.Option("--max-llm-rpm", help="Max Meta/LLM escalations per minute")] = 10,
+    max_llm_daily: Annotated[int, typer.Option("--max-llm-daily", help="Hard daily cap on LLM-escalated packages (0 = unlimited)")] = 200,
+    triage_only: Annotated[bool, typer.Option("--triage-only", help="Run single-shot Layer 2 triage only (skip multi-turn Layer 3 investigator to save tokens)")] = False,
     workers: Annotated[int, typer.Option("--workers", "-w", help="Concurrent worker threads for live npm scanning")] = 8,
     fresh_hours: Annotated[float, typer.Option("--fresh-hours", help="Only scan versions published within last N hours")] = 2.0,
     from_head: Annotated[bool, typer.Option("--from-head", help="Jump directly to live npm HEAD immediately on start")] = False,
@@ -1002,36 +1059,60 @@ def cmd_monitor_start(
         settings.ledger_repo = ledger_repo
     if openssf_repo:
         settings.openssf_repo = openssf_repo
-    monitor = LiveNpmMonitor(
-        settings=settings,
-        min_llm_risk=min_llm_risk,
-        max_llm_rpm=max_llm_rpm,
-        workers=workers,
-        stamp_bitcoin=not no_bitcoin,
-        auto_upgrade_ots=not no_auto_ots_upgrade,
-        ots_upgrade_interval=ots_upgrade_interval,
-        auto_push_ledger=auto_push_ledger or settings.auto_push_ledger,
-        auto_openssf_pr=auto_openssf_pr or settings.auto_openssf_pr,
-        auto_verify_truth=not no_auto_verify_truth,
-        truth_check_interval=truth_check_interval,
-        from_head=from_head,
-        backfill=backfill,
-        fresh_window_hours=fresh_hours,
-        baseline_snapshots=baseline_snapshot or (
-            [str(Path("docs/snapshot.json"))] if Path("docs/snapshot.json").is_file() else []
-        ),
-    )
+    eco = ecosystem.strip().lower()
+    if eco in {"pypi", "pip", "python"}:
+        monitor = LivePyPIMonitor(
+            settings=settings,
+            min_llm_risk=min_llm_risk,
+            max_llm_rpm=max_llm_rpm,
+            max_llm_daily=max_llm_daily,
+            triage_only=triage_only,
+            workers=workers,
+            stamp_bitcoin=not no_bitcoin,
+            auto_upgrade_ots=not no_auto_ots_upgrade,
+            ots_upgrade_interval=ots_upgrade_interval,
+            auto_push_ledger=auto_push_ledger or settings.auto_push_ledger,
+            auto_openssf_pr=auto_openssf_pr or settings.auto_openssf_pr,
+        )
+        feed_label = "pypi.org/rss/updates.xml + packages.xml"
+        panel_title = "cli-guard Operator PyPI Monitor"
+    else:
+        monitor = LiveNpmMonitor(
+            settings=settings,
+            min_llm_risk=min_llm_risk,
+            max_llm_rpm=max_llm_rpm,
+            max_llm_daily=max_llm_daily,
+            triage_only=triage_only,
+            workers=workers,
+            stamp_bitcoin=not no_bitcoin,
+            auto_upgrade_ots=not no_auto_ots_upgrade,
+            ots_upgrade_interval=ots_upgrade_interval,
+            auto_push_ledger=auto_push_ledger or settings.auto_push_ledger,
+            auto_openssf_pr=auto_openssf_pr or settings.auto_openssf_pr,
+            auto_verify_truth=not no_auto_verify_truth,
+            truth_check_interval=truth_check_interval,
+            from_head=from_head,
+            backfill=backfill,
+            fresh_window_hours=fresh_hours,
+            baseline_snapshots=baseline_snapshot or (
+                [str(Path("docs/snapshot.json"))] if Path("docs/snapshot.json").is_file() else []
+            ),
+        )
+        feed_label = "replicate.npmjs.com/registry/_changes"
+        panel_title = "cli-guard Operator npm Monitor"
     stats = MonitorStats()
+    daily_lbl = f", max {max_llm_daily}/day" if max_llm_daily > 0 else ", unlimited/day"
+    mode_lbl = ", triage-only" if triage_only else ", triage+investigator"
     console.print(
         Panel(
-            f"Feed: [cyan]replicate.npmjs.com/registry/_changes[/cyan]\n"
-            f"LLM escalation: {'disabled (--no-llm)' if no_llm else f'{settings.llm_provider}:{settings.effective_triage_model} (risk >= {min_llm_risk}, max {max_llm_rpm} rpm)'}\n"
+            f"Feed: [cyan]{feed_label}[/cyan]\n"
+            f"LLM escalation: {'disabled (--no-llm)' if no_llm else f'{settings.llm_provider}:{settings.effective_triage_model} (risk >= {min_llm_risk}, max {max_llm_rpm} rpm{daily_lbl}{mode_lbl})'}\n"
             f"Bitcoin OTS anchoring: {'disabled' if no_bitcoin else f'enabled (auto-upgrade every {int(monitor.ots_upgrade_interval)}s)'}\n"
-            f"Auto ground-truth check: {'disabled' if no_auto_verify_truth else f'flagged every {int(monitor.truth_check_interval)}s'}\n"
+            f"Auto ground-truth check: {'disabled' if no_auto_verify_truth else f'flagged every {int(truth_check_interval)}s'}\n"
             f"GitHub ledger & showcase sync: {settings.ledger_repo if monitor.auto_push_ledger and settings.ledger_repo else 'disabled'}\n"
             f"OpenSSF auto-PR: {settings.openssf_repo if monitor.auto_openssf_pr else 'disabled'}\n"
             f"Findings dir: {monitor.ledger.findings_dir}",
-            title="cli-guard Operator npm Monitor",
+            title=panel_title,
             expand=False,
         )
     )
@@ -1066,18 +1147,20 @@ def cmd_monitor_status() -> None:
     last_seq = cache.get_state("npm_last_seq") or "not initialized"
     entries = ledger.list_ledger_entries()
 
-    counts_map = cache.count_scanned_by_verdict(ecosystem="npm")
-    mal = counts_map.get(VerdictLabel.MALICIOUS.value, 0)
-    susp = counts_map.get(VerdictLabel.SUSPICIOUS.value, 0)
-    ben = counts_map.get(VerdictLabel.BENIGN.value, 0)
-    skipped = counts_map.get("skipped", 0)
+    npm_counts = cache.count_scanned_by_verdict(ecosystem="npm")
+    pypi_counts = cache.count_scanned_by_verdict(ecosystem="pypi")
+    mal = npm_counts.get(VerdictLabel.MALICIOUS.value, 0) + pypi_counts.get(VerdictLabel.MALICIOUS.value, 0)
+    susp = npm_counts.get(VerdictLabel.SUSPICIOUS.value, 0) + pypi_counts.get(VerdictLabel.SUSPICIOUS.value, 0)
+    ben = npm_counts.get(VerdictLabel.BENIGN.value, 0) + pypi_counts.get(VerdictLabel.BENIGN.value, 0)
+    skipped = npm_counts.get("skipped", 0) + pypi_counts.get("skipped", 0)
     total = mal + susp + ben
+    pypi_total = sum(v for k, v in pypi_counts.items() if k != "skipped")
     confirmed_btc = sum(1 for e in entries if e.get("ots_status") == "confirmed")
 
     console.print(
         Panel(
             f"Last npm update_seq: [cyan]{last_seq}[/cyan]\n"
-            f"Total scanned packages recorded: {total} (malicious={mal}, suspicious={susp}, benign={ben}, skipped={skipped})\n"
+            f"Total scanned packages recorded: {total} (npm={total - pypi_total}, pypi={pypi_total}; malicious={mal}, suspicious={susp}, benign={ben}, skipped={skipped})\n"
             f"Public ledger commitments: {len(entries)} (Bitcoin-confirmed OTS={confirmed_btc})\n"
             f"Ledger file: {ledger.ledger_path}",
             title="cli-guard Monitor Status",

@@ -240,14 +240,15 @@ def build_openssf_pr_artifacts(
 
     osv_doc = ledger.export_openssf_malicious_package(finding_id)
     rep = fdata["report"]
+    eco = str(rep.get("ecosystem") or "npm").lower()
     pkg_name = str(rep["name"])
     version = str(rep["version"])
 
-    # OpenSSF malicious-packages path convention: osv/malicious/npm/<pkg>/MAL-0000-<id>.json
+    # OpenSSF malicious-packages path convention: osv/malicious/<eco>/<pkg>/MAL-0000-<id>.json
     safe_pkg_dir = pkg_name.strip("/")
-    rel_path = f"osv/malicious/npm/{safe_pkg_dir}/MAL-0000-{finding_id}.json"
+    rel_path = f"osv/malicious/{eco}/{safe_pkg_dir}/MAL-0000-{finding_id}.json"
 
-    pr_title = f"Malicious npm package: {pkg_name}@{version}"
+    pr_title = f"Malicious {eco} package: {pkg_name}@{version}"
 
     citations_md = ""
     verif = rep.get("verification") or {}
@@ -271,7 +272,7 @@ def build_openssf_pr_artifacts(
 
     pr_body = (
         f"## Malicious Package Report (cli-guard)\n\n"
-        f"- **Ecosystem:** `npm`\n"
+        f"- **Ecosystem:** `{eco}`\n"
         f"- **Package:** `{pkg_name}`\n"
         f"- **Version:** `{version}`\n"
         f"- **Integrity:** `{rep.get('integrity') or 'n/a'}`\n"

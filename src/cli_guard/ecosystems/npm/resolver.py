@@ -325,16 +325,29 @@ class NpmAdapter(EcosystemAdapter):
         external: list[str] = []
         combined = {**metadata.dependencies, **metadata.optional_dependencies}
 
+        pkg_scope = (
+            metadata.name.split("/", 1)[0]
+            if metadata.name.startswith("@") and "/" in metadata.name
+            else None
+        )
         checked = 0
         for dep_name, dep_spec in combined.items():
-            if is_external_dep_spec(dep_spec):
+            cleaned_spec = dep_spec.strip()
+            if cleaned_spec.startswith(_WORKSPACE_PREFIXES):
+                continue
+            if is_external_dep_spec(cleaned_spec):
                 external.append(f"{dep_name} -> {dep_spec}")
                 continue
-            if dep_spec.startswith("npm:"):
-                inner = parse_npm_spec(dep_spec)
+            if cleaned_spec.startswith("npm:"):
+                inner = parse_npm_spec(cleaned_spec)
                 target_name = inner.name
             else:
                 target_name = dep_name
+
+            # Same-org scoped packages (e.g. @elementor/* -> @elementor/*) cannot be
+            # claimed by outsiders and often publish concurrently in monorepo release trains.
+            if pkg_scope and target_name.startswith(f"{pkg_scope}/"):
+                continue
 
             # Cap network HEAD checks per package to keep guard latency predictable
             if checked >= 25:

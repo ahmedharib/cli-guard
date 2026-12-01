@@ -138,6 +138,7 @@ class Settings:
     fail_open: bool = False
     max_investigator_turns: int = 8
     npm_registry_url: str = "https://registry.npmjs.org"
+    pypi_registry_url: str = "https://pypi.org"
     osv_api_url: str = "https://api.osv.dev/v1"
     http_timeout_seconds: float = 30.0
     max_tarball_bytes: int = 50 * 1024 * 1024
@@ -255,6 +256,7 @@ class Settings:
             fail_open=os.environ.get("CG_FAIL_OPEN", "false").lower() in {"1", "true", "yes"},
             max_investigator_turns=max_turns,
             npm_registry_url=os.environ.get("CG_NPM_REGISTRY", "https://registry.npmjs.org").rstrip("/"),
+            pypi_registry_url=os.environ.get("CG_PYPI_REGISTRY", "https://pypi.org").rstrip("/"),
             ots_upgrade_interval_seconds=ots_interval,
             github_token=gh_token,
             ledger_repo=os.environ.get("CG_LEDGER_REPO", "").strip() or None,

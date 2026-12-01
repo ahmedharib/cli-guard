@@ -47,6 +47,16 @@ class InvisibleUnicodeHit:
     categories: list[str] = field(default_factory=list)
 
 
+def split_lines_lf(text: str) -> list[str]:
+    """Split text strictly on LF (`\\n`) so 1-based line numbers match Tree-sitter."""
+    if not text:
+        return []
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line.rstrip("\r") for line in lines]
+
+
 def shannon_entropy(data: str) -> float:
     """Compute Shannon entropy in bits per character."""
     if not data:
@@ -58,22 +68,65 @@ def shannon_entropy(data: str) -> float:
     return -sum((c / length) * math.log2(c / length) for c in freq.values())
 
 
+def _classify_invisible_char(cp: int) -> tuple[str, bool] | None:
+    """Return (category_label, is_benign_when_isolated) or None if not an invisible/stego code point."""
+    if 0x202A <= cp <= 0x202E:
+        return ("bidi-override-trojan-source", False)
+    if 0x2061 <= cp <= 0x206F:
+        return ("invisible-format-char", False)
+    if 0xE0100 <= cp <= 0xE01EF:
+        return ("variation-selector-supplement", False)
+    if 0xFE00 <= cp <= 0xFE0D:
+        return ("variation-selector-bmp", False)
+    # Standard emoji/text presentation selectors (U+FE0E/U+FE0F), word joiner (U+2060), and
+    # natural-language joiners/marks (ZWSP/ZWNJ/ZWJ/LRM/RLM) are normal in emojis, mentions,
+    # Persian, Khmer, Arabic, and UI layout tricks when isolated; flag when packed in runs.
+    if cp in {0xFE0E, 0xFE0F}:
+        return ("variation-selector-bmp", True)
+    if cp == 0x2060:
+        return ("invisible-format-char", True)
+    if 0x200B <= cp <= 0x200F:
+        return ("zero-width/direction-mark", True)
+    return None
+
+
 def detect_invisible_unicode(text: str) -> list[InvisibleUnicodeHit]:
     """Detect zero-width, Bidi override (Trojan Source), and variation-selector steganography."""
     hits: list[InvisibleUnicodeHit] = []
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        cats: set[str] = set()
-        count = 0
-        for ch in line:
+    for line_no, line in enumerate(split_lines_lf(text), start=1):
+        # Collect contiguous runs of invisible characters on this line
+        runs: list[list[tuple[str, bool]]] = []
+        current_run: list[tuple[str, bool]] = []
+        for idx, ch in enumerate(line):
             cp = ord(ch)
             # Allow a single BOM at the very start of line 1
-            if line_no == 1 and cp == 0xFEFF:
+            if line_no == 1 and idx == 0 and cp == 0xFEFF:
+                if current_run:
+                    runs.append(current_run)
+                    current_run = []
                 continue
-            for lo, hi, label in INVISIBLE_RANGES:
-                if lo <= cp <= hi:
-                    count += 1
+            cls = _classify_invisible_char(cp)
+            if cls is not None:
+                current_run.append(cls)
+            elif current_run:
+                runs.append(current_run)
+                current_run = []
+        if current_run:
+            runs.append(current_run)
+
+        if not runs:
+            continue
+
+        line_has_high_risk = any(
+            not benign_if_isolated for run in runs for _, benign_if_isolated in run
+        )
+        cats: set[str] = set()
+        count = 0
+        for run in runs:
+            if len(run) >= 2 or line_has_high_risk or any(not b for _, b in run):
+                count += len(run)
+                for label, _ in run:
                     cats.add(label)
-                    break
         if count > 0:
             hits.append(
                 InvisibleUnicodeHit(line=line_no, count=count, categories=sorted(cats))

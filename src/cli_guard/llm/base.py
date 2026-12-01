@@ -71,12 +71,15 @@ def extract_json_object(text: str) -> dict[str, Any]:
     start = stripped.find("{")
     end = stripped.rfind("}")
     if start != -1 and end > start:
-        try:
-            parsed = json.loads(stripped[start : end + 1])
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError as exc:
-            raise LLMError(f"Failed to parse JSON from model response: {exc}") from exc
+        candidate = stripped[start : end + 1]
+        for strict in (True, False):
+            try:
+                parsed = json.loads(candidate, strict=strict)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError as exc:
+                if not strict:
+                    raise LLMError(f"Failed to parse JSON from model response: {exc}") from exc
 
     raise LLMError(f"Model response did not contain a valid JSON object: {stripped[:200]}")
 

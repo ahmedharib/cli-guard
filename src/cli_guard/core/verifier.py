@@ -61,7 +61,13 @@ def verify_llm_verdict(
     # 2. Check install-time reachability claim against AST reachability graph
     reach = static_report.capabilities.reachability
     if llm_verdict.claims_install_execution and valid_citations:
-        reachable_set = set(reach.reachable_at_install) | {"package.json", "binding.gyp"}
+        reachable_set = set(reach.reachable_at_install) | {
+            "package.json",
+            "binding.gyp",
+            "setup.py",
+            "setup.cfg",
+            "pyproject.toml",
+        }
         cited_files = {c.file for c in valid_citations}
         if not (cited_files & reachable_set):
             if static_report.capabilities.has_computed_require:
