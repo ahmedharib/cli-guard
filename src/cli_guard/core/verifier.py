@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from cli_guard.ecosystems.base import strip_rel_prefix
 from cli_guard.models import (
     Citation,
     LLMVerdict,
@@ -22,7 +23,7 @@ def verify_llm_verdict(
     warnings: list[str] = []
 
     for cit in llm_verdict.citations:
-        norm_file = cit.file.lstrip("./")
+        norm_file = strip_rel_prefix(cit.file)
         line_count = file_line_counts.get(norm_file)
         if line_count is None:
             invalid_citations.append(cit)

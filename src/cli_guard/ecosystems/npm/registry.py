@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import httpx
 
-from cli_guard.ecosystems.base import InMemoryArchive
+from cli_guard.ecosystems.base import InMemoryArchive, strip_rel_prefix
 from cli_guard.ecosystems.npm.npmrc import NpmrcConfig
 from cli_guard.ecosystems.npm.semver_npm import find_previous_version, resolve_version
 from cli_guard.models import PackageMetadata, PackageSpec
@@ -76,6 +76,15 @@ BINARY_EXTENSIONS: frozenset[str] = frozenset(
 class RegistryError(RuntimeError):
     """Raised when registry lookup or safe archive extraction fails."""
 
+    def __init__(self, message: str, *, permanent: bool | None = None) -> None:
+        super().__init__(message)
+        if permanent is None:
+            low = message.lower()
+            permanent = any(
+                tok in low for tok in ("exceeds max", "corrupt", "traversal", "mismatch", "unsupported")
+            )
+        self.permanent = permanent
+
 
 def _parse_iso_datetime(raw: str | None) -> datetime | None:
     if not raw:
@@ -103,9 +112,9 @@ def _extract_maintainers(obj: dict[str, Any]) -> list[str]:
 def _normalize_bin(pkg_name: str, raw_bin: Any) -> dict[str, str]:
     if isinstance(raw_bin, str):
         short = pkg_name.split("/")[-1]
-        return {short: raw_bin.lstrip("./")}
+        return {short: strip_rel_prefix(raw_bin)}
     if isinstance(raw_bin, dict):
-        return {str(k): str(v).lstrip("./") for k, v in raw_bin.items() if v}
+        return {str(k): strip_rel_prefix(str(v)) for k, v in raw_bin.items() if v}
     return {}
 
 
@@ -141,27 +150,31 @@ def unpack_tarball_bytes(
 
     try:
         with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:*") as tf:
-            for member in tf.getmembers():
+            for member in tf:
                 if not member.isfile():
                     # Ignore symlinks, hardlinks, FIFOs, devices, directories
                     continue
 
                 file_count += 1
                 if file_count > max_files:
-                    raise RegistryError(f"Tarball exceeds max file count ({max_files}).")
+                    raise RegistryError(
+                        f"Tarball exceeds max file count ({max_files}).", permanent=True
+                    )
 
                 if member.size < 0 or (total_bytes + member.size) > max_extracted_bytes:
                     raise RegistryError(
-                        f"Tarball exceeds max uncompressed size ({max_extracted_bytes} bytes)."
+                        f"Tarball exceeds max uncompressed size ({max_extracted_bytes} bytes).",
+                        permanent=True,
                     )
 
                 raw_name = member.name.replace("\\", "/")
                 norm = posixpath.normpath(raw_name).lstrip("/")
                 if norm.startswith("..") or "/../" in f"/{norm}/":
-                    # Reject path traversal entries silently or raise
-                    raise RegistryError(f"Unsafe path traversal entry in tarball: {member.name}")
+                    raise RegistryError(
+                        f"Unsafe path traversal entry in tarball: {member.name}", permanent=True
+                    )
 
-                # Strip standard npm `package/` root prefix
+                # Strip standard npm `package/` prefix immediately; handle non-`package/` wrappers below
                 if "/" in norm:
                     top, rest = norm.split("/", 1)
                     rel_path = rest if top == "package" else norm
@@ -176,21 +189,61 @@ def unpack_tarball_bytes(
                     continue
                 content = extracted.read(member.size + 1)
                 total_bytes += len(content)
+                if total_bytes > max_extracted_bytes:
+                    raise RegistryError(
+                        f"Tarball exceeds max uncompressed size ({max_extracted_bytes} bytes).",
+                        permanent=True,
+                    )
                 archive.file_sizes[rel_path] = len(content)
 
                 ext = posixpath.splitext(rel_path)[1].lower()
-                is_known_binary = ext in BINARY_EXTENSIONS or b"\x00" in content[:2048]
-                if is_known_binary:
+                is_text_ext = ext in TEXT_EXTENSIONS
+                if ext in BINARY_EXTENSIONS or (not is_text_ext and b"\x00" in content[:2048]):
                     archive.binary_files.append(rel_path)
                     continue
 
-                if ext in TEXT_EXTENSIONS or len(content) <= 512 * 1024:
+                if is_text_ext or len(content) <= 512 * 1024:
                     try:
-                        archive.text_files[rel_path] = content.decode("utf-8", errors="replace")
+                        decoded = content.decode("utf-8", errors="replace")
+                        if "\x00" in decoded:
+                            decoded = decoded.replace("\x00", " ")
+                            archive.anomalous_files[rel_path] = (
+                                "Executable/source file contains embedded NUL bytes"
+                            )
+                        archive.text_files[rel_path] = decoded
                     except Exception:
                         archive.binary_files.append(rel_path)
     except tarfile.TarError as exc:
-        raise RegistryError(f"Corrupt or unsupported tarball archive: {exc}") from exc
+        raise RegistryError(f"Corrupt or unsupported tarball archive: {exc}", permanent=True) from exc
+
+    # Match npm `strip: 1` when tarball wraps files in a custom top-level directory (e.g. `p/package.json`)
+    if "package.json" not in archive.text_files:
+        top_dirs = {
+            p.split("/", 1)[0]
+            for p in (*archive.text_files.keys(), *archive.binary_files)
+            if "/" in p
+        }
+        has_root_files = any(
+            "/" not in p for p in (*archive.text_files.keys(), *archive.binary_files)
+        )
+        if len(top_dirs) == 1 and not has_root_files:
+            prefix = f"{next(iter(top_dirs))}/"
+            archive.text_files = {
+                (k[len(prefix):] if k.startswith(prefix) else k): v
+                for k, v in archive.text_files.items()
+            }
+            archive.binary_files = [
+                (k[len(prefix):] if k.startswith(prefix) else k)
+                for k in archive.binary_files
+            ]
+            archive.file_sizes = {
+                (k[len(prefix):] if k.startswith(prefix) else k): v
+                for k, v in archive.file_sizes.items()
+            }
+            archive.anomalous_files = {
+                (k[len(prefix):] if k.startswith(prefix) else k): v
+                for k, v in archive.anomalous_files.items()
+            }
 
     return archive
 

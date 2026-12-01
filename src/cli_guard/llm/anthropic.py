@@ -41,21 +41,28 @@ class AnthropicProvider(LLMProvider):
 
         system_parts: list[str] = []
         serialized: list[dict[str, Any]] = []
+        def _append_user_blocks(new_blocks: list[dict[str, Any]]) -> None:
+            if serialized and serialized[-1]["role"] == "user":
+                prev_c = serialized[-1]["content"]
+                if isinstance(prev_c, str):
+                    serialized[-1]["content"] = [{"type": "text", "text": prev_c}, *new_blocks]
+                else:
+                    prev_c.extend(new_blocks)
+            else:
+                serialized.append({"role": "user", "content": new_blocks})
+
         for msg in messages:
             if msg.role == "system":
                 system_parts.append(msg.content)
             elif msg.role == "tool":
-                serialized.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": msg.tool_call_id or "call_0",
-                                "content": msg.content,
-                            }
-                        ],
-                    }
+                _append_user_blocks(
+                    [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": msg.tool_call_id or "call_0",
+                            "content": msg.content,
+                        }
+                    ]
                 )
             elif msg.role == "assistant" and msg.tool_calls:
                 blocks: list[dict[str, Any]] = []
@@ -71,6 +78,8 @@ class AnthropicProvider(LLMProvider):
                         }
                     )
                 serialized.append({"role": "assistant", "content": blocks})
+            elif msg.role == "user":
+                _append_user_blocks([{"type": "text", "text": msg.content}])
             else:
                 serialized.append({"role": msg.role, "content": msg.content})
 
@@ -110,7 +119,10 @@ class AnthropicProvider(LLMProvider):
         if resp.status_code >= 400:
             raise LLMError(f"[anthropic] API error {resp.status_code}: {resp.text[:400]}")
 
-        data = resp.json()
+        try:
+            data = resp.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise LLMError(f"[anthropic] Malformed JSON response: {exc}") from exc
         text_chunks: list[str] = []
         tool_calls: list[ToolCall] = []
         for block in data.get("content") or []:

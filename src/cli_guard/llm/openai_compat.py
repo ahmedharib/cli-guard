@@ -110,12 +110,25 @@ class OpenAICompatProvider(LLMProvider):
                 # Reasoning models (e.g. Meta Muse Spark) count reasoning_tokens toward max_tokens;
                 # if finish_reason=='length' with empty output OR truncated JSON, retry once with higher cap.
                 if resp.status_code == 200:
-                    probe = resp.json()
-                    ch0 = (probe.get("choices") or [{}])[0]
+                    try:
+                        probe = resp.json()
+                    except ValueError as exc:
+                        raise LLMError(f"[{self.name}] Invalid JSON response from {url}: {resp.text[:300]}") from exc
+                    ch0 = (probe.get("choices") or [{}])[0] or {}
                     msg0 = ch0.get("message") or {}
-                    truncated_json = json_mode and ch0.get("finish_reason") == "length"
+                    finish_reason = ch0.get("finish_reason")
+                    has_truncated_tool_json = False
+                    for raw_tc in msg0.get("tool_calls") or []:
+                        raw_a = (raw_tc.get("function") or {}).get("arguments")
+                        if isinstance(raw_a, str) and raw_a.strip():
+                            try:
+                                json.loads(raw_a)
+                            except json.JSONDecodeError:
+                                has_truncated_tool_json = True
+                                break
+                    truncated_json = finish_reason == "length" and (json_mode or has_truncated_tool_json)
                     empty_truncated = (
-                        ch0.get("finish_reason") == "length"
+                        finish_reason == "length"
                         and not (msg0.get("content") or "")
                         and not (msg0.get("tool_calls") or [])
                     )
@@ -130,10 +143,13 @@ class OpenAICompatProvider(LLMProvider):
                 f"[{self.name}] API error {resp.status_code} from {url}: {resp.text[:400]}"
             )
 
-        data = resp.json()
-        choices = data.get("choices") or []
-        if not choices:
-            raise LLMError(f"[{self.name}] Empty choices in response: {data}")
+        try:
+            data = resp.json()
+            choices = data.get("choices") or []
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise LLMError(f"[{self.name}] Malformed JSON body from {url}: {exc}") from exc
+        if not choices or not isinstance(choices[0], dict):
+            raise LLMError(f"[{self.name}] Empty or invalid choices in response: {data}")
 
         message = choices[0].get("message") or {}
         content = message.get("content") or ""
@@ -149,8 +165,10 @@ class OpenAICompatProvider(LLMProvider):
             if isinstance(raw_args, str):
                 try:
                     args = json.loads(raw_args) if raw_args.strip() else {}
-                except json.JSONDecodeError:
-                    args = {}
+                except json.JSONDecodeError as exc:
+                    raise LLMError(
+                        f"[{self.name}] Truncated/invalid tool arguments JSON for `{fn.get('name', '')}`: {raw_args[:200]}"
+                    ) from exc
             elif isinstance(raw_args, dict):
                 args = raw_args
             else:

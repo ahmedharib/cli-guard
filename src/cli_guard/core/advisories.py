@@ -86,19 +86,22 @@ class AdvisoryClient:
                             "version": ver,
                             "package": {
                                 "name": name,
-                                "ecosystem": OSV_ECOSYSTEM_MAP.get(eco, eco),
+                                "ecosystem": OSV_ECOSYSTEM_MAP.get(eco.lower(), eco),
                             },
                         }
                         for eco, name, ver in chunk
                     ]
-                    resp = client.post(
-                        f"{self.osv_api_url}/querybatch",
-                        json={"queries": queries},
-                    )
-                    if resp.status_code != 200:
+                    try:
+                        resp = client.post(
+                            f"{self.osv_api_url}/querybatch",
+                            json={"queries": queries},
+                        )
+                        if resp.status_code != 200:
+                            continue
+                        data = resp.json()
+                    except (httpx.HTTPError, ValueError):
                         continue
-                    data = resp.json()
-                    batch_results = data.get("results", [])
+                    batch_results = data.get("results", []) if isinstance(data, dict) else []
                     detail_cache: dict[str, dict[str, object]] = {}
 
                     for pkg, entry in zip(chunk, batch_results, strict=False):
@@ -115,9 +118,6 @@ class AdvisoryClient:
                                 if isinstance(r, dict) and r.get("url")
                             ]
 
-                            # OSV `/querybatch` returns minimal `{id, modified}` without aliases/summary;
-                            # hydrate matched IDs via `/vulns/{id}` (cached in SQLite) so GHSA-* malware
-                            # aliases (`MAL-*`) and summaries are never missed.
                             if not aliases and not summary and not refs:
                                 details = detail_cache.get(adv_id)
                                 if details is None and self.cache is not None:
@@ -148,14 +148,13 @@ class AdvisoryClient:
                                                     summary=str(details["summary"]),
                                                     references=list(details["references"]),
                                                 )
-                                    except httpx.HTTPError:
-                                        details = {}
-                                if details is None:
-                                    details = {}
-                                detail_cache[adv_id] = details
-                                aliases = [str(a) for a in details.get("aliases", [])]
-                                summary = str(details.get("summary", ""))
-                                refs = [str(u) for u in details.get("references", [])]
+                                    except (httpx.HTTPError, ValueError):
+                                        details = None
+                                if details is not None:
+                                    detail_cache[adv_id] = details
+                                    aliases = [str(a) for a in details.get("aliases", [])]
+                                    summary = str(details.get("summary", ""))
+                                    refs = [str(u) for u in details.get("references", [])]
 
                             is_mal = adv_id.startswith("MAL-") or any(
                                 a.startswith("MAL-") for a in aliases
@@ -173,7 +172,6 @@ class AdvisoryClient:
                                 )
                             )
         except httpx.HTTPError:
-            # Offline or transient OSV failure: fall back cleanly to local blocklist + static AST.
             pass
 
         return results

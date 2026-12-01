@@ -10,6 +10,7 @@ from cli_guard.ecosystems.base import InMemoryArchive
 from cli_guard.ecosystems.pypi.ast_scanner import scan_pypi_archive
 from cli_guard.models import (
     CapabilityFinding,
+    CapabilityKind,
     CapabilitySummary,
     PackageMetadata,
     VersionDiff,
@@ -64,20 +65,25 @@ def compute_pypi_version_diff(
                 metadata.scripts["build-backend"],
             )
 
-    prev_kind_sym_set = {(f.kind, f.symbol) for f in prev_caps.findings}
+    prev_kind_sym_set = {(f.kind, f.symbol, "install" in f.reachable_from) for f in prev_caps.findings}
     prev_kind_set = {f.kind for f in prev_caps.findings}
+    changed_file_set = set(added_files) | set(modified_files) | {"setup.py", "pyproject.toml"}
 
     new_capabilities: list[CapabilityFinding] = []
     for f in current_caps.findings:
-        if (f.kind, f.symbol) not in prev_kind_sym_set:
-            if (
-                f.kind not in prev_kind_set
-                or f.file in added_files
-                or f.file in modified_files
-                or f.file in {"setup.py", "pyproject.toml"}
-                or "install" in f.reachable_from
-            ):
+        key = (f.kind, f.symbol, "install" in f.reachable_from)
+        is_new_in_install = "install" in f.reachable_from and f.file in changed_file_set
+        if key not in prev_kind_sym_set:
+            if f.kind not in prev_kind_set or f.file in changed_file_set or "install" in f.reachable_from:
                 new_capabilities.append(f)
+        elif is_new_in_install and f.kind in {
+            CapabilityKind.EXEC,
+            CapabilityKind.DYNAMIC_EXEC,
+            CapabilityKind.NETWORK,
+            CapabilityKind.SENSITIVE_READ,
+            CapabilityKind.OBFUSCATION,
+        }:
+            new_capabilities.append(f)
 
     provenance_dropped = metadata.previous_has_provenance and not metadata.has_provenance
 

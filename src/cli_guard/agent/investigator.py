@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any
 
-from cli_guard.agent.triage_llm import _parse_verdict_dict
+from cli_guard.agent.triage_llm import _parse_verdict_dict, wrap_untrusted_data
 from cli_guard.core.deobfuscate import detect_invisible_unicode, split_lines_lf, static_deobfuscate
+from cli_guard.ecosystems.base import strip_rel_prefix
 from cli_guard.llm.base import (
     ChatMessage,
     LLMProvider,
@@ -129,6 +131,15 @@ INVESTIGATOR_TOOLS: list[ToolSpec] = [
 ]
 
 
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 class PackageInspectorToolbox:
     """Executes strictly read-only static inspection tools against an in-memory tarball."""
 
@@ -143,27 +154,30 @@ class PackageInspectorToolbox:
         self.all_file_sizes = all_file_sizes
 
     def execute(self, name: str, args: dict[str, Any]) -> str:
+        if not isinstance(args, dict):
+            args = {}
         if name == "list_files":
-            prefix = str(args.get("prefix", "")).lstrip("./")
-            limit = min(200, max(1, int(args.get("limit", 80))))
+            prefix = strip_rel_prefix(str(args.get("prefix", "")))
+            limit = min(200, max(1, _safe_int(args.get("limit"), 80)))
             files = [
                 {"file": path, "bytes": size, "is_text": path in self.text_files}
                 for path, size in sorted(self.all_file_sizes.items())
                 if not prefix or path.startswith(prefix)
             ]
-            return json.dumps(
-                {"total_matching": len(files), "files": files[:limit]},
-                indent=2,
+            return wrap_untrusted_data(
+                json.dumps({"total_matching": len(files), "files": files[:limit]}, indent=2)
             )
 
         if name == "read_lines":
-            path = str(args.get("file", "")).lstrip("./")
+            path = strip_rel_prefix(str(args.get("file", "")))
             text = self.text_files.get(path)
             if text is None:
                 return json.dumps({"error": f"File not found or binary: {path}"})
             lines = split_lines_lf(text)
-            start = max(1, int(args.get("start_line", 1)))
-            end = min(len(lines), int(args.get("end_line", start + 119)))
+            start = max(1, _safe_int(args.get("start_line"), 1))
+            end = min(len(lines), _safe_int(args.get("end_line"), start + 119))
+            if end < start:
+                end = start
             if end - start > 150:
                 end = start + 150
             numbered = [
@@ -171,29 +185,36 @@ class PackageInspectorToolbox:
                 for ln in range(start, end + 1)
                 if ln <= len(lines)
             ]
-            return (
-                f"<untrusted_package_data file=\"{path}\" total_lines=\"{len(lines)}\">\n"
-                + "\n".join(numbered)
-                + "\n</untrusted_package_data>"
+            safe_file = path.replace('"', "")
+            return wrap_untrusted_data(
+                "\n".join(numbered),
+                attrs=f'file="{safe_file}" total_lines="{len(lines)}"',
             )
 
         if name == "search_regex":
             pattern = str(args.get("pattern", ""))
-            max_hits = min(50, max(1, int(args.get("max_hits", 25))))
+            if not pattern or len(pattern) > 200:
+                return json.dumps({"error": "Pattern must be 1-200 characters."})
+            max_hits = min(50, max(1, _safe_int(args.get("max_hits"), 25)))
             try:
                 rx = re.compile(pattern, re.IGNORECASE)
             except re.error as exc:
                 return json.dumps({"error": f"Invalid regex: {exc}"})
             hits: list[dict[str, Any]] = []
+            deadline = time.monotonic() + 2.0
             for path, text in sorted(self.text_files.items()):
                 for ln, line in enumerate(split_lines_lf(text), start=1):
-                    if rx.search(line):
+                    if time.monotonic() > deadline:
+                        return wrap_untrusted_data(
+                            json.dumps({"hits": hits, "truncated": "search timeout"}, indent=2)
+                        )
+                    if rx.search(line[:1000]):
                         hits.append({"file": path, "line": ln, "text": line.strip()[:220]})
                         if len(hits) >= max_hits:
                             break
                 if len(hits) >= max_hits:
                     break
-            return f"<untrusted_package_data>\n{json.dumps(hits, indent=2)}\n</untrusted_package_data>"
+            return wrap_untrusted_data(json.dumps(hits, indent=2))
 
         if name == "get_capabilities":
             kind_filter = str(args.get("kind", "")).strip().lower()
@@ -216,66 +237,69 @@ class PackageInspectorToolbox:
                         "snippet": f.snippet[:180],
                     }
                 )
-            return json.dumps(
-                {
-                    "counts": self.report.capabilities.capability_counts,
-                    "reachability": self.report.capabilities.reachability.model_dump(),
-                    "findings": items[:60],
-                },
-                indent=2,
+            return wrap_untrusted_data(
+                json.dumps(
+                    {
+                        "counts": self.report.capabilities.capability_counts,
+                        "reachability": self.report.capabilities.reachability.model_dump(),
+                        "findings": items[:60],
+                    },
+                    indent=2,
+                )
             )
 
         if name == "get_version_diff":
             if self.report.version_diff is None:
                 return json.dumps({"info": "No previous version available for diffing."})
-            return (
-                "<untrusted_package_data>\n"
-                + self.report.version_diff.model_dump_json(indent=2)
-                + "\n</untrusted_package_data>"
-            )
+            return wrap_untrusted_data(self.report.version_diff.model_dump_json(indent=2))
 
         if name == "static_deobfuscate":
             snippet = str(args.get("snippet", ""))[:8000]
             decoded = static_deobfuscate(snippet)
             invisible = detect_invisible_unicode(snippet)
-            return json.dumps(
-                {
-                    "decoded": [
-                        {"technique": a.technique, "raw": a.raw, "decoded": a.decoded}
-                        for a in decoded
-                    ],
-                    "invisible_unicode_hits": [
-                        {"line": h.line, "count": h.count, "categories": h.categories}
-                        for h in invisible[:15]
-                    ],
-                },
-                indent=2,
+            return wrap_untrusted_data(
+                json.dumps(
+                    {
+                        "decoded": [
+                            {"technique": a.technique, "raw": a.raw, "decoded": a.decoded}
+                            for a in decoded
+                        ],
+                        "invisible_unicode_hits": [
+                            {"line": h.line, "count": h.count, "categories": h.categories}
+                            for h in invisible[:15]
+                        ],
+                    },
+                    indent=2,
+                )
             )
 
         if name == "get_metadata":
             meta = self.report.metadata
-            return json.dumps(
-                {
-                    "name": meta.name,
-                    "version": meta.version,
-                    "age_hours": meta.age_hours,
-                    "has_provenance": meta.has_provenance,
-                    "previous_version": meta.previous_version,
-                    "previous_has_provenance": meta.previous_has_provenance,
-                    "maintainers": meta.maintainers,
-                    "previous_maintainers": meta.previous_maintainers,
-                    "publisher": meta.publisher,
-                    "scripts": meta.scripts,
-                    "bin_entries": meta.bin_entries,
-                    "dependencies": meta.dependencies,
-                    "typosquat_targets": self.report.typosquat_targets,
-                    "phantom_dependencies": self.report.phantom_dependencies,
-                    "external_dependencies": self.report.external_dependencies,
-                    "advisories": [a.model_dump() for a in self.report.advisories],
-                    "risk_score": self.report.risk_score,
-                    "risk_reasons": self.report.risk_reasons,
-                },
-                indent=2,
+            return wrap_untrusted_data(
+                json.dumps(
+                    {
+                        "ecosystem": meta.ecosystem,
+                        "name": meta.name,
+                        "version": meta.version,
+                        "age_hours": meta.age_hours,
+                        "has_provenance": meta.has_provenance,
+                        "previous_version": meta.previous_version,
+                        "previous_has_provenance": meta.previous_has_provenance,
+                        "maintainers": meta.maintainers,
+                        "previous_maintainers": meta.previous_maintainers,
+                        "publisher": meta.publisher,
+                        "scripts": meta.scripts,
+                        "bin_entries": meta.bin_entries,
+                        "dependencies": meta.dependencies,
+                        "typosquat_targets": self.report.typosquat_targets,
+                        "phantom_dependencies": self.report.phantom_dependencies,
+                        "external_dependencies": self.report.external_dependencies,
+                        "advisories": [a.model_dump() for a in self.report.advisories],
+                        "risk_score": self.report.risk_score,
+                        "risk_reasons": self.report.risk_reasons,
+                    },
+                    indent=2,
+                )
             )
 
         return json.dumps({"error": f"Unknown tool: {name}"})
@@ -311,6 +335,7 @@ def run_investigator_agent(
 
     model_label = f"{provider.name}:{model}"
 
+    max_turns = max(2, max_turns)
     for turn in range(1, max_turns + 1):
         # On the final turn, force a verdict without further tool calls
         is_last_turn = turn == max_turns
@@ -340,7 +365,10 @@ def run_investigator_agent(
                         ),
                         trace,
                     )
-                tool_out = toolbox.execute(tc.name, tc.arguments)
+                try:
+                    tool_out = toolbox.execute(tc.name, tc.arguments)
+                except Exception as exc:
+                    tool_out = json.dumps({"error": f"Tool execution failed: {exc}"})
                 messages.append(
                     ChatMessage(
                         role="tool",
@@ -354,8 +382,9 @@ def run_investigator_agent(
                     ChatMessage(
                         role="user",
                         content=(
-                            "Final turn: stop calling inspection tools and return ONLY the final "
-                            "JSON verdict object with exact file/line citations."
+                            "Final turn: stop calling inspection tools and return ONLY the JSON verdict object matching: "
+                            '{"verdict":"benign|suspicious|malicious","confidence":0.0,"claims_install_execution":false,'
+                            '"attack_categories":[],"summary":"...","citations":[{"file":"...","start_line":1,"end_line":1,"reason":"..."}]}.'
                         ),
                     )
                 )

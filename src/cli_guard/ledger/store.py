@@ -7,6 +7,9 @@ import json
 import os
 import secrets
 import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,10 +26,56 @@ from cli_guard.models import FinalReport
 _LEDGER_LOCK = threading.Lock()
 
 
+@contextmanager
+def ledger_file_lock(data_dir: Path) -> Iterator[None]:
+    """Cross-thread + cross-process advisory file lock protecting `ledger.jsonl` and findings."""
+    lock_path = data_dir / ".ledger.lock"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with _LEDGER_LOCK:
+        with lock_path.open("a+b") as fh:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                if fh.tell() == 0 and lock_path.stat().st_size == 0:
+                    fh.write(b"0")
+                    fh.flush()
+                fh.seek(0)
+                for _ in range(200):
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                try:
+                    yield
+                finally:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp_path.write_text(text, encoding="utf-8")
-    os.replace(tmp_path, path)
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
 
 
 def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
@@ -88,8 +137,35 @@ class FindingsLedgerStore:
         *,
         scan_source: str = "monitor",
         stamp_bitcoin: bool = True,
+        allow_duplicate: bool = False,
     ) -> dict[str, Any]:
         """Save full showcase details, create salted SHA-256 commitment, and optionally stamp in Bitcoin."""
+        if not allow_duplicate:
+            for existing in self.list_findings()[:200]:
+                rep = existing.get("report") or {}
+                if (
+                    rep.get("ecosystem") == report.ecosystem
+                    and rep.get("name") == report.name
+                    and rep.get("version") == report.version
+                    and (not report.integrity or rep.get("integrity") == report.integrity)
+                ):
+                    fid_ex = str(existing.get("finding_id") or "")
+                    ots_ex = self.ots_dir / f"{fid_ex}.ots"
+                    ots_stat = "unstamped"
+                    if ots_ex.exists():
+                        for le in self.list_ledger_entries():
+                            if le.get("finding_id") == fid_ex:
+                                ots_stat = str(le.get("ots_status") or "pending")
+                                break
+                    return {
+                        "finding_id": fid_ex,
+                        "finding_path": str(self.findings_dir / f"{fid_ex}.json"),
+                        "commitment_sha256": str(existing.get("commitment_sha256") or ""),
+                        "ots_path": str(ots_ex) if ots_ex.exists() else "",
+                        "ots_status": ots_stat,
+                        "ots_errors": [],
+                    }
+
         detected_dt = datetime.now(UTC)
         detected_iso = detected_dt.isoformat()
         finding_id = self._next_finding_id(detected_dt)
@@ -134,7 +210,7 @@ class FindingsLedgerStore:
             "report": report.model_dump(mode="json"),
         }
         finding_path = self.findings_dir / f"{finding_id}.json"
-        finding_path.write_text(json.dumps(showcase_record, indent=2), encoding="utf-8")
+        _atomic_write_text(finding_path, json.dumps(showcase_record, indent=2))
 
         # Save private secret (kept off public ledger until responsible reveal)
         secret_record = {
@@ -144,7 +220,7 @@ class FindingsLedgerStore:
             "payload": commitment_payload,
         }
         secret_path = self.secrets_dir / f"{finding_id}.secret.json"
-        secret_path.write_text(json.dumps(secret_record, indent=2), encoding="utf-8")
+        _atomic_write_text(secret_path, json.dumps(secret_record, indent=2))
 
         ots_status_str = "unstamped"
         ots_errors: list[str] = []
@@ -169,7 +245,7 @@ class FindingsLedgerStore:
             "ots_status": ots_status_str,
             "status": "committed",
         }
-        with _LEDGER_LOCK:
+        with ledger_file_lock(self.data_dir):
             with self.ledger_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(public_entry) + "\n")
 
@@ -211,7 +287,7 @@ class FindingsLedgerStore:
         """
         if not updates_by_id:
             return
-        with _LEDGER_LOCK:
+        with ledger_file_lock(self.data_dir):
             current = self.list_ledger_entries()
             changed = False
             for entry in current:
@@ -244,7 +320,7 @@ class FindingsLedgerStore:
         path = self.findings_dir / f"{finding_id}.json"
         if not path.exists():
             return
-        with _LEDGER_LOCK:
+        with ledger_file_lock(self.data_dir):
             data = json.loads(path.read_text(encoding="utf-8"))
             data["ground_truth"] = ground_truth
             _atomic_write_text(path, json.dumps(data, indent=2))
@@ -414,7 +490,7 @@ class FindingsLedgerStore:
 
         fpath = self.findings_dir / f"{finding_id}.json"
         if fpath.exists():
-            with _LEDGER_LOCK:
+            with ledger_file_lock(self.data_dir):
                 fdata = json.loads(fpath.read_text(encoding="utf-8"))
                 fdata["revealed"] = True
                 fdata["reveal_path"] = str(reveal_path)

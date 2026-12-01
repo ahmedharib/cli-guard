@@ -14,7 +14,11 @@ from cli_guard.core.deobfuscate import (
     split_lines_lf,
     static_deobfuscate,
 )
-from cli_guard.ecosystems.base import InMemoryArchive
+from cli_guard.ecosystems.base import (
+    InMemoryArchive,
+    append_archive_anomalies,
+    strip_rel_prefix,
+)
 from cli_guard.models import (
     CapabilityFinding,
     CapabilityKind,
@@ -118,6 +122,11 @@ SUSPICIOUS_SHELL_PATTERNS: tuple[tuple[re.Pattern[str], str, Severity], ...] = (
         Severity.CRITICAL,
     ),
     (
+        re.compile(r"\bbase64\b.*(?:-d|--decode).*\|.*\b(?:sh|bash|zsh|node|python)\b", re.IGNORECASE),
+        "Base64-decoded payload piped to shell in install script",
+        Severity.CRITICAL,
+    ),
+    (
         re.compile(r"\b(?:powershell|pwsh)\b.*(?:-enc|-encodedcommand|iex|invoke-expression|downloadstring)", re.IGNORECASE),
         "Encoded/remote PowerShell execution in install script",
         Severity.CRITICAL,
@@ -133,11 +142,20 @@ SUSPICIOUS_SHELL_PATTERNS: tuple[tuple[re.Pattern[str], str, Severity], ...] = (
         Severity.MEDIUM,
     ),
     (
-        re.compile(r"\bnode\s+-e\b", re.IGNORECASE),
-        "Inline `node -e` execution in install script",
+        re.compile(r"\b(?:node|bun)\s+(?:-e|--eval|-p|--print)\b", re.IGNORECASE),
+        "Inline `node -e/--eval` execution in install script",
+        Severity.HIGH,
+    ),
+    (
+        re.compile(r"\b(?:python3?|perl|ruby|osascript)\s+-e|-c\b", re.IGNORECASE),
+        "Inline interpreter execution in install script",
         Severity.HIGH,
     ),
 )
+
+_PIPE_SHELL_JS_RE = SUSPICIOUS_SHELL_PATTERNS[0][0]
+_POWERSHELL_ENC_JS_RE = SUSPICIOUS_SHELL_PATTERNS[2][0]
+_RUN_SCRIPT_CHAIN_RE = re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([a-zA-Z0-9_.:-]+)")
 
 PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"ignore\s+(?:all\s+)?previous\s+instructions", re.IGNORECASE),
@@ -148,7 +166,7 @@ PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _NODE_SCRIPT_FILE_RE = re.compile(
-    r"""(?:node|bun|tsx|ts-node|sh|bash|python3?)\s+(?:-[a-zA-Z]+\s+)*['"]?([./a-zA-Z0-9_\-]+\.(?:[cm]?js|ts|sh|py))['"]?"""
+    r"""(?:node|bun|tsx|ts-node|sh|bash|python3?)\s+(?:--?[a-zA-Z0-9\-]+(?:=\S+)?\s+)*['"]?([./a-zA-Z0-9_\-]+(?:\.(?:[cm]?js|ts|sh|py))?)['"]?"""
 )
 _EXTERNAL_URL_RE = re.compile(r"https?://([a-zA-Z0-9.-]+)(?::\d+)?(/[^\s'\"`<>]*)?")
 _BENIGN_URL_DOMAINS: frozenset[str] = frozenset(
@@ -192,7 +210,7 @@ def _resolve_relative_import(
     if not specifier.startswith("."):
         return None
     base_dir = posixpath.dirname(from_file)
-    joined = posixpath.normpath(posixpath.join(base_dir, specifier)).lstrip("./")
+    joined = strip_rel_prefix(posixpath.normpath(posixpath.join(base_dir, specifier)))
     candidates = [joined]
     for ext in JS_EXTENSIONS + (".json",):
         candidates.append(joined + ext)
@@ -207,14 +225,15 @@ def _resolve_relative_import(
 def _extract_pkg_json_entrypoints(
     archive: InMemoryArchive,
     metadata: PackageMetadata,
-) -> tuple[list[str], list[str], list[str]]:
-    """Return (install_entrypoints, bin_entrypoints, main_entrypoints)."""
+) -> tuple[list[str], list[str], list[str], dict[str, str], list[str], list[str]]:
+    """Return (install_entrypoints, bin_entrypoints, main_entrypoints, effective_scripts, install_script_keys, manifest_mismatches)."""
     available = set(archive.text_files.keys()) | set(archive.binary_files)
     install_entries: list[str] = []
     bin_entries: list[str] = []
     main_entries: list[str] = []
 
     scripts = dict(metadata.scripts)
+    mismatches: list[str] = []
     pkg_json_raw = archive.text_files.get("package.json")
     pkg_doc: dict[str, Any] = {}
     if pkg_json_raw:
@@ -222,20 +241,37 @@ def _extract_pkg_json_entrypoints(
             pkg_doc = json.loads(pkg_json_raw)
             if isinstance(pkg_doc.get("scripts"), dict):
                 for k, v in pkg_doc["scripts"].items():
-                    if isinstance(v, str):
-                        scripts.setdefault(str(k), v)
+                    if not isinstance(v, str):
+                        continue
+                    sk = str(k)
+                    has_registry_scripts = bool(metadata.scripts) or (
+                        bool(metadata.tarball_url) and metadata.version != "external-url"
+                    )
+                    if sk in INSTALL_HOOK_NAMES and has_registry_scripts and metadata.scripts.get(sk) != v:
+                        mismatches.append(sk)
+                    # Tarball package.json is what npm actually executes on install
+                    scripts[sk] = v
         except json.JSONDecodeError:
             pkg_doc = {}
 
-    for hook in INSTALL_HOOK_NAMES:
-        cmd = scripts.get(hook)
-        if not cmd:
-            continue
+    install_script_keys: list[str] = [h for h in INSTALL_HOOK_NAMES if scripts.get(h)]
+    seen_hooks: set[str] = set(install_script_keys)
+    q_hooks: deque[tuple[str, int]] = deque((h, 0) for h in install_script_keys)
+    while q_hooks:
+        hk, depth = q_hooks.popleft()
+        cmd = scripts.get(hk) or ""
         for match in _NODE_SCRIPT_FILE_RE.finditer(cmd):
-            rel = match.group(1).lstrip("./")
+            rel = strip_rel_prefix(match.group(1))
             resolved = _resolve_relative_import("package.json", f"./{rel}", available) or rel
             if resolved in available and resolved not in install_entries:
                 install_entries.append(resolved)
+        if depth < 3:
+            for ch in _RUN_SCRIPT_CHAIN_RE.finditer(cmd):
+                sub = ch.group(1)
+                if sub in scripts and sub not in seen_hooks:
+                    seen_hooks.add(sub)
+                    install_script_keys.append(sub)
+                    q_hooks.append((sub, depth + 1))
 
     if "binding.gyp" in available:
         install_entries.append("binding.gyp")
@@ -249,7 +285,7 @@ def _extract_pkg_json_entrypoints(
         elif isinstance(raw, dict):
             raw_bins = {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
     for target in raw_bins.values():
-        rel = target.lstrip("./")
+        rel = strip_rel_prefix(target)
         resolved = _resolve_relative_import("package.json", f"./{rel}", available) or rel
         if resolved in available and resolved not in bin_entries:
             bin_entries.append(resolved)
@@ -275,12 +311,12 @@ def _extract_pkg_json_entrypoints(
         main_candidates.append("index.js")
 
     for cand in main_candidates:
-        rel = cand.lstrip("./")
+        rel = strip_rel_prefix(cand)
         resolved = _resolve_relative_import("package.json", f"./{rel}", available) or rel
         if resolved in available and resolved not in main_entries:
             main_entries.append(resolved)
 
-    return install_entries, bin_entries, main_entries
+    return install_entries, bin_entries, main_entries, scripts, install_script_keys, mismatches
 
 
 def _is_likely_minified(text: str) -> bool:
@@ -366,7 +402,7 @@ def _walk_ast_js(
         node = stack.pop()
         ntype = node.type
 
-        if ntype == "import_statement":
+        if ntype in {"import_statement", "export_statement"}:
             source_node = node.child_by_field_name("source")
             if source_node is not None:
                 spec = _strip_quotes(_node_text(source_node, src_bytes))
@@ -421,33 +457,56 @@ def _walk_ast_js(
                                     det_crit=True,
                                 )
 
-                # Dynamic eval / Function / vm
-                elif func_text in {"eval", "Function", "global.eval", "globalThis.eval"} or last_ident in DYNAMIC_EXEC_CALLEES:
-                    _add(
-                        CapabilityKind.DYNAMIC_EXEC,
-                        Severity.HIGH,
-                        node,
-                        func_text,
-                        f"Dynamic code evaluation via `{func_text}(...)`",
-                    )
+                # Dynamic eval / Function / vm / indirect (0, eval) / constructor.constructor
+                elif (
+                    func_text in {"eval", "Function", "global.eval", "globalThis.eval", "createRequire", "process.getBuiltinModule"}
+                    or last_ident in DYNAMIC_EXEC_CALLEES
+                    or "constructor.constructor" in func_text
+                    or (func_text == "Reflect.construct" and arg_children and _node_text(arg_children[0], src_bytes) == "Function")
+                    or (ntype == "call_expression" and "(0,eval)" in func_text.replace(" ", ""))
+                ):
+                    if func_text in {"createRequire", "process.getBuiltinModule"} or "createRequire" in func_text:
+                        has_computed_require = True
+                        _add(
+                            CapabilityKind.COMPUTED_REQUIRE,
+                            Severity.HIGH,
+                            node,
+                            func_text,
+                            f"Dynamic builtin/require factory `{func_text}(...)` hides module imports",
+                        )
+                    else:
+                        _add(
+                            CapabilityKind.DYNAMIC_EXEC,
+                            Severity.HIGH,
+                            node,
+                            func_text,
+                            f"Dynamic code evaluation via `{func_text}(...)`",
+                        )
 
-                # Process execution calls
+                # Process execution calls (plus inline curl|sh / encoded PowerShell detection)
                 elif last_ident in EXEC_CALLEES and (
                     "child_process" in func_text
                     or func_text in EXEC_CALLEES
                     or func_text.startswith(("cp.", "proc.", "childProcess."))
+                    or last_ident in {"execSync", "spawnSync", "execFileSync", "execFile"}
                 ):
+                    det_crit = any(
+                        _PIPE_SHELL_JS_RE.search(_node_text(a, src_bytes))
+                        or _POWERSHELL_ENC_JS_RE.search(_node_text(a, src_bytes))
+                        for a in arg_children
+                    )
                     _add(
                         CapabilityKind.EXEC,
-                        Severity.HIGH,
+                        Severity.CRITICAL if det_crit else Severity.HIGH,
                         node,
                         func_text,
                         f"Process execution call `{func_text}(...)`",
+                        det_crit=det_crit,
                     )
 
-                # Network calls
+                # Network calls (including dns.lookup / dns.resolve)
                 elif func_text in {"fetch", "globalThis.fetch"} or (
-                    last_ident in {"request", "get", "post", "connect"}
+                    last_ident in {"request", "get", "post", "connect", "lookup", "resolve", "resolve4", "resolve6", "resolveTxt"}
                     and any(
                         tok in func_text
                         for tok in ("http", "https", "net", "axios", "got", "dns", "tls")
@@ -476,7 +535,9 @@ def _walk_ast_js(
                             func_text,
                             f"Encoded payload decoding via `{func_text}`{preview}",
                         )
-                elif func_text == "String.fromCharCode" and len(arg_children) >= 6:
+                elif func_text.startswith("String.fromCharCode") and (
+                    len(arg_children) >= 6 or ".apply" in func_text or any(c.type == "spread_element" for c in arg_children)
+                ):
                     decoded = static_deobfuscate(_node_text(node, src_bytes))
                     preview = f" -> {decoded[0].decoded[:80]!r}" if decoded else ""
                     _add(
@@ -484,7 +545,7 @@ def _walk_ast_js(
                         Severity.HIGH,
                         node,
                         "String.fromCharCode",
-                        f"Character-code string obfuscation ({len(arg_children)} codes){preview}",
+                        f"Character-code string obfuscation ({len(arg_children)} arg(s)){preview}",
                     )
 
         elif ntype == "new_expression":
@@ -508,9 +569,13 @@ def _walk_ast_js(
                         f"Network client instantiation `new {ctor}(...)`",
                     )
 
-        elif ntype == "member_expression":
-            member_text = _node_text(node, src_bytes)
-            if member_text == "process.env":
+        elif ntype in {"member_expression", "subscript_expression"}:
+            member_text = _node_text(node, src_bytes).replace(" ", "")
+            if (
+                member_text == "process.env"
+                or member_text.endswith(".process.env")
+                or member_text in {'process["env"]', "process['env']", "process?.env"}
+            ):
                 _add(
                     CapabilityKind.SENSITIVE_READ,
                     Severity.MEDIUM,
@@ -519,7 +584,18 @@ def _walk_ast_js(
                     "Reads environment variables (`process.env`)",
                 )
 
-        elif ntype == "string":
+        elif ntype == "variable_declarator":
+            decl_text = _node_text(node, src_bytes).replace(" ", "")
+            if "=process" in decl_text and ("{env" in decl_text or ":env" in decl_text):
+                _add(
+                    CapabilityKind.SENSITIVE_READ,
+                    Severity.MEDIUM,
+                    node,
+                    "process.env",
+                    "Destructures environment variables (`{ env } = process`)",
+                )
+
+        elif ntype in {"string", "template_string"}:
             raw_str = _node_text(node, src_bytes)
             val = _strip_quotes(raw_str)
             if len(val) >= 4:
@@ -536,7 +612,8 @@ def _walk_ast_js(
 
                 # High-entropy opaque blob check (skip data URIs and legitimate minified bundles)
                 if (
-                    not minified
+                    ntype == "string"
+                    and not minified
                     and len(val) >= 96
                     and " " not in val[:80]
                     and not val.startswith(("data:", "http://", "https://", "-----BEGIN"))
@@ -654,7 +731,9 @@ def scan_npm_archive(
 ) -> CapabilitySummary:
     """Scan an in-memory npm tarball with Tree-sitter AST, reachability, and steganography checks."""
     available = set(archive.text_files.keys()) | set(archive.binary_files)
-    install_entries, bin_entries, main_entries = _extract_pkg_json_entrypoints(archive, metadata)
+    install_entries, bin_entries, main_entries, effective_scripts, install_script_keys, mismatches = (
+        _extract_pkg_json_entrypoints(archive, metadata)
+    )
 
     all_findings: list[CapabilityFinding] = []
     edges: dict[str, list[str]] = {}
@@ -663,13 +742,59 @@ def scan_npm_archive(
     has_invisible = False
     has_prompt_inj = False
 
-    # 1. Inspect package.json install hooks & bin declarations
-    has_install_scripts = False
-    for hook in INSTALL_HOOK_NAMES:
-        cmd = metadata.scripts.get(hook)
+    # 1. Inspect package.json install hooks, chained scripts, binding.gyp & bin declarations
+    has_install_scripts = bool(install_script_keys) or ("binding.gyp" in available)
+    for mm in mismatches:
+        all_findings.append(
+            CapabilityFinding(
+                kind=CapabilityKind.INSTALL_SCRIPT,
+                severity=Severity.CRITICAL,
+                file="package.json",
+                line=1,
+                end_line=1,
+                symbol=mm,
+                snippet=f"Tarball package.json `{mm}` differs from registry metadata",
+                detail=f"Manifest confusion: tarball `{mm}` does not match packument metadata",
+                reachable_from=[f"script:{mm}", "install"],
+                deterministic_critical=True,
+            )
+        )
+    if "binding.gyp" in available:
+        all_findings.append(
+            CapabilityFinding(
+                kind=CapabilityKind.INSTALL_SCRIPT,
+                severity=Severity.MEDIUM,
+                file="binding.gyp",
+                line=1,
+                end_line=1,
+                symbol="binding.gyp",
+                snippet="binding.gyp triggers native `node-gyp rebuild` on install",
+                detail="Defines native build configuration `binding.gyp`",
+                reachable_from=["script:binding.gyp", "install"],
+            )
+        )
+        gyp_text = archive.text_files.get("binding.gyp", "")
+        if "<!(" in gyp_text or "<!@(" in gyp_text:
+            has_det_gyp = bool(_PIPE_SHELL_JS_RE.search(gyp_text) or _POWERSHELL_ENC_JS_RE.search(gyp_text))
+            all_findings.append(
+                CapabilityFinding(
+                    kind=CapabilityKind.EXEC,
+                    severity=Severity.CRITICAL if has_det_gyp else Severity.HIGH,
+                    file="binding.gyp",
+                    line=1,
+                    end_line=1,
+                    symbol="binding.gyp:<!(",
+                    snippet=gyp_text[:180].strip(),
+                    detail="binding.gyp executes inline command expansion (`<!(...)`) during install",
+                    reachable_from=["script:binding.gyp", "install"],
+                    deterministic_critical=has_det_gyp,
+                )
+            )
+
+    for hook in install_script_keys:
+        cmd = effective_scripts.get(hook)
         if not cmd:
             continue
-        has_install_scripts = True
         all_findings.append(
             CapabilityFinding(
                 kind=CapabilityKind.INSTALL_SCRIPT,
@@ -805,6 +930,8 @@ def scan_npm_archive(
                 edges[rel_path] = imports
             if has_comp:
                 computed_req_files.append(rel_path)
+
+    append_archive_anomalies(all_findings, archive)
 
     # 4. Compute reachability from install scripts and bin entrypoints
     reachable_install = _bfs_reachable(install_entries, edges)

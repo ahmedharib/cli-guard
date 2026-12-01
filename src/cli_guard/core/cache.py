@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from cli_guard.models import FinalReport, VerdictLabel
@@ -89,14 +91,20 @@ class VerdictCache:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+        try:
+            conn.execute("PRAGMA busy_timeout=10000;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(SCHEMA_SQL)
 
     def get(
@@ -333,6 +341,14 @@ class VerdictCache:
                 (ecosystem, name, version),
             ).fetchone()
         return row is not None
+
+    def get_scanned_verdict(self, ecosystem: str, name: str, version: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT verdict FROM scanned_packages WHERE ecosystem = ? AND name = ? AND version = ? LIMIT 1",
+                (ecosystem, name, version),
+            ).fetchone()
+        return str(row["verdict"]) if row else None
 
     def list_scanned_packages(
         self,

@@ -21,6 +21,7 @@ from cli_guard.dashboard.ui import DASHBOARD_HTML
 from cli_guard.ecosystems.npm.resolver import NpmAdapter
 from cli_guard.ledger.store import FindingsLedgerStore
 from cli_guard.llm.factory import create_provider
+from cli_guard.models import VerdictLabel
 
 
 def _is_publicly_disclosable_finding(finding: dict[str, Any]) -> bool:
@@ -52,10 +53,10 @@ def build_dashboard_snapshot(
 
     scanned = [
         r
-        for r in cache.list_scanned_packages(ecosystem="npm", limit=300)
+        for r in cache.list_scanned_packages(ecosystem=None, limit=300)
         if r.get("verdict") != "skipped"
     ]
-    verdict_counts = cache.count_scanned_by_verdict(ecosystem="npm")
+    verdict_counts = cache.count_scanned_by_verdict(ecosystem=None)
     raw_findings = ledger.list_findings()[:50]
     all_ledger_entries = ledger.list_ledger_entries()
     ledger_entries = all_ledger_entries[-200:]
@@ -125,18 +126,32 @@ def build_dashboard_snapshot(
     if public_safe:
         redacted_scanned: list[dict[str, Any]] = []
         redacted_pkg_names: set[str] = set()
+        disclosed_ids: set[str] = {
+            str(f.get("finding_id") or "") for f in findings if f.get("finding_id")
+        }
+        # Collect ALL unrevealed findings across both ecosystems so logs never leak older/PyPI names
+        for f in ledger.list_findings():
+            if not _is_publicly_disclosable_finding(f):
+                rep = f.get("report") or {}
+                nm = str(rep.get("name") or "")
+                vr = str(rep.get("version") or "")
+                if nm and vr:
+                    redacted_pkg_names.add(f"{nm}@{vr}")
+                    redacted_pkg_names.add(f"{nm}=={vr}")
+
         for row in scanned:
             v = str(row.get("verdict") or "").lower()
             key = (str(row.get("name", "")), str(row.get("version", "")))
             if v in {"malicious", "suspicious"} and key not in disclosed_pkg_keys:
                 redacted_pkg_names.add(f"{key[0]}@{key[1]}")
+                redacted_pkg_names.add(f"{key[0]}=={key[1]}")
                 fid = str(row.get("finding_id") or "")
                 redacted_scanned.append(
                     {
                         **row,
                         "name": f"[redacted:{fid or 'pending'}]",
                         "version": "*",
-                        "summary": "Salted SHA-256 commitment pending independent OSV/npm confirmation.",
+                        "summary": "Salted SHA-256 commitment pending independent OSV/registry confirmation.",
                     }
                 )
             else:
@@ -148,10 +163,16 @@ def build_dashboard_snapshot(
         for entry in logs:
             msg = str(entry.get("message") or "")
             pkg_tag = str(entry.get("package") or "")
-            if pkg_tag and pkg_tag in redacted_pkg_names:
-                fid = str(entry.get("finding_id") or "pending")
-                msg = msg.replace(pkg_tag, f"[redacted:{fid}]")
-                safe_logs.append({**entry, "package": f"[redacted:{fid}]", "message": msg})
+            fid = str(entry.get("finding_id") or "")
+            is_unrevealed_flag = "FLAGGED " in msg and fid not in disclosed_ids
+            if (pkg_tag and pkg_tag in redacted_pkg_names) or is_unrevealed_flag:
+                redacted_lbl = f"[redacted:{fid or 'pending'}]"
+                if pkg_tag:
+                    msg = msg.replace(pkg_tag, redacted_lbl)
+                for p in redacted_pkg_names:
+                    if p in msg:
+                        msg = msg.replace(p, redacted_lbl)
+                safe_logs.append({**entry, "package": redacted_lbl, "message": msg})
             elif any(p in msg for p in redacted_pkg_names):
                 for p in redacted_pkg_names:
                     if p in msg:
@@ -234,10 +255,17 @@ class PublicApiLimiter:
         with self._lock:
             q = self._ip_checks[client_ip]
             self._prune(q, 3600.0, now)
+            if not q:
+                self._ip_checks.pop(client_ip, None)
+                q = self._ip_checks[client_ip]
             if len(q) >= self.max_checks_per_ip_hour:
                 retry = max(1, int(3600.0 - (now - q[0])))
                 return False, retry
             q.append(now)
+            if len(self._ip_checks) > 10000:
+                stale = [k for k, dq in list(self._ip_checks.items())[:2000] if not dq or dq[-1] < now - 3600.0]
+                for k in stale:
+                    self._ip_checks.pop(k, None)
             return True, 0
 
     def allow_llm(self, client_ip: str) -> bool:
@@ -249,6 +277,9 @@ class PublicApiLimiter:
             self._prune(self._global_llm, 86400.0, now)
             ip_q = self._ip_llm[client_ip]
             self._prune(ip_q, 86400.0, now)
+            if not ip_q:
+                self._ip_llm.pop(client_ip, None)
+                ip_q = self._ip_llm[client_ip]
             if len(self._global_llm) >= self.max_llm_global_day:
                 return False
             if len(ip_q) >= self.max_llm_per_ip_day:
@@ -275,13 +306,14 @@ def create_dashboard_server(
         else ("*" if public_api else "")
     )
     active_limiter = limiter or (PublicApiLimiter() if public_api else None)
+    check_sem = threading.Semaphore(8)
 
     class _DashboardHandler(http.server.BaseHTTPRequestHandler):
         def _client_ip(self) -> str:
             if trust_proxy:
-                xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-                if xff:
-                    return xff
+                parts = [p.strip() for p in (self.headers.get("X-Forwarded-For") or "").split(",") if p.strip()]
+                if parts:
+                    return parts[-1]
             return str(self.client_address[0])
 
         def _send(
@@ -329,8 +361,17 @@ def create_dashboard_server(
 
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
-            length = int(self.headers.get("Content-Length", "0") or 0)
-            raw_body = self.rfile.read(min(length, 65536)) if length > 0 else b"{}"
+            if not public_api:
+                origin = (self.headers.get("Origin") or "").strip().lower()
+                if origin and not origin.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
+                    self._send(403, b'{"error":"Cross-origin POST forbidden on local dashboard."}', "application/json")
+                    return
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                self._send(400, b'{"error":"Invalid Content-Length header."}', "application/json")
+                return
+            raw_body = self.rfile.read(min(max(0, length), 65536)) if length > 0 else b"{}"
 
             if path == "/api/ots/upgrade":
                 if public_api:
@@ -396,31 +437,78 @@ def create_dashboard_server(
                         self._send(200, cached_hit.model_dump_json().encode("utf-8"), "application/json")
                         return
 
-                    # Check whether LLM quota permits escalation (otherwise degrade gracefully to static AST)
-                    llm_allowed = True
-                    if active_limiter is not None:
-                        llm_allowed = active_limiter.allow_llm(client_ip)
-
-                    pipeline = SecurityPipeline(
-                        settings=settings,
-                        adapter=adapter,
-                        cache=cache,
-                        advisories=advisories,
-                        llm_provider=create_provider(settings) if llm_allowed else None,
-                    )
-                    report = pipeline.evaluate(
-                        spec,
-                        use_cache=True,
-                        enable_diff=True,
-                        enable_llm=llm_allowed,
-                        prefetched_metadata=meta,
-                        scan_source="public_api" if public_api else "dashboard",
-                    )
-                    if active_limiter is not None and not llm_allowed and report.risk_score >= settings.triage_risk_threshold:
-                        report.extra["rate_limit_notice"] = (
-                            "Daily public LLM quota reached; completed using static Layer 0 + Layer 1 AST analysis."
+                    if not check_sem.acquire(timeout=5.0):
+                        self._send(503, b'{"error":"Server busy, try again shortly."}', "application/json")
+                        return
+                    try:
+                        # Run Layer 0 + Layer 1 first so benign checks never burn public LLM quota
+                        static_pipe = SecurityPipeline(
+                            settings=settings,
+                            adapter=adapter,
+                            cache=cache,
+                            advisories=advisories,
+                            llm_provider=None,
                         )
-                    self._send(200, report.model_dump_json().encode("utf-8"), "application/json")
+                        static_only_rep = static_pipe.evaluate(
+                            spec,
+                            use_cache=True,
+                            write_cache=False,
+                            record_scan=not public_api,
+                            enable_diff=True,
+                            enable_llm=False,
+                            prefetched_metadata=meta,
+                            scan_source="public_api" if public_api else "dashboard",
+                        )
+
+                        needs_llm = (
+                            static_only_rep.verdict != VerdictLabel.BENIGN
+                            and static_only_rep.static_report is not None
+                            and not static_only_rep.static_report.deterministic_block
+                            and static_only_rep.risk_score >= settings.triage_risk_threshold
+                        )
+                        if not needs_llm:
+                            cache.put(static_only_rep)
+                            self._send(200, static_only_rep.model_dump_json().encode("utf-8"), "application/json")
+                            return
+
+                        llm_allowed = True
+                        if active_limiter is not None:
+                            llm_allowed = active_limiter.allow_llm(client_ip)
+
+                        if not llm_allowed:
+                            cache.put(static_only_rep)
+                            static_only_rep.extra["rate_limit_notice"] = (
+                                "Daily public LLM quota reached; completed using static Layer 0 + Layer 1 AST analysis."
+                            )
+                            self._send(200, static_only_rep.model_dump_json().encode("utf-8"), "application/json")
+                            return
+
+                        pipeline = SecurityPipeline(
+                            settings=settings,
+                            adapter=adapter,
+                            cache=cache,
+                            advisories=advisories,
+                            llm_provider=create_provider(settings),
+                        )
+                        pre_static = (
+                            (static_only_rep.static_report, static_pipe.last_archive)
+                            if static_only_rep.static_report is not None and static_pipe.last_archive is not None
+                            else None
+                        )
+                        report = pipeline.evaluate(
+                            spec,
+                            use_cache=False,
+                            write_cache=True,
+                            record_scan=not public_api,
+                            enable_diff=True,
+                            enable_llm=True,
+                            prefetched_metadata=meta,
+                            precomputed_static=pre_static,
+                            scan_source="public_api" if public_api else "dashboard",
+                        )
+                        self._send(200, report.model_dump_json().encode("utf-8"), "application/json")
+                    finally:
+                        check_sem.release()
                 except Exception as exc:
                     self._send(400, json.dumps({"error": str(exc)}).encode("utf-8"), "application/json")
                 return

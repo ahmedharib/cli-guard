@@ -31,15 +31,23 @@ class LockedPackage:
     warnings: list[str] = field(default_factory=list)
 
 
-def _check_resolved_url(url: str) -> str | None:
+def _check_resolved_url(url: str, *, expected_name: str = "") -> str | None:
     if not url:
         return None
-    if url.startswith(("git+", "git://", "github:", "file:")):
+    if url.startswith(("git+", "git://", "github:", "gitlab:", "bitbucket:", "file:", "exec:", "link:", "portal:", "patch:")):
         return f"Non-registry resolved spec in lockfile: {url}"
-    if url.startswith(("http://", "https://")):
-        host = (urlparse(url).hostname or "").lower()
+    if url.startswith("http://"):
+        return f"Insecure unencrypted HTTP tarball URL in lockfile: {url}"
+    if url.startswith("https://"):
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
         if host and host not in STANDARD_NPM_HOSTS:
             return f"Non-standard registry host in lockfile: {host} ({url})"
+        # Verify tarball package path matches declared package name (prevents confusion in package-lock.json)
+        if expected_name and "/-/" in parsed.path:
+            url_pkg = parsed.path.split("/-/", 1)[0].lstrip("/")
+            if url_pkg and url_pkg != expected_name and not url_pkg.endswith(f"/{expected_name}"):
+                return f"Tarball URL package `{url_pkg}` does not match declared `{expected_name}`"
     return None
 
 
@@ -58,24 +66,34 @@ def parse_package_lock_json(path: Path) -> list[LockedPackage]:
             if entry.get("link"):
                 continue
             version = str(entry.get("version") or "").strip()
-            if not version:
-                continue
+            resolved = str(entry.get("resolved") or "")
             name = str(entry.get("name") or "").strip()
             if not name:
-                # Extract package name from last `node_modules/` segment
                 marker = "node_modules/"
                 if marker in pkg_path:
                     name = pkg_path.rsplit(marker, 1)[1]
                 else:
                     continue
+            if not version:
+                url_warn = _check_resolved_url(resolved, expected_name=name)
+                if url_warn:
+                    results.append(
+                        LockedPackage(
+                            name=name,
+                            version="*",
+                            resolved_url=resolved,
+                            source_file=path.name,
+                            warnings=[url_warn],
+                        )
+                    )
+                continue
             key = (name, version)
             if key in seen:
                 continue
             seen.add(key)
 
-            resolved = str(entry.get("resolved") or "")
             warnings: list[str] = []
-            url_warn = _check_resolved_url(resolved)
+            url_warn = _check_resolved_url(resolved, expected_name=name)
             if url_warn:
                 warnings.append(url_warn)
 
@@ -99,16 +117,24 @@ def parse_package_lock_json(path: Path) -> list[LockedPackage]:
             if not isinstance(entry, dict):
                 continue
             version = str(entry.get("version") or "").strip()
-            if version and (name, version) not in seen:
-                seen.add((name, version))
+            real_name = name
+            if version.startswith("npm:"):
+                inner = version[4:]
+                if "@" in inner and not inner.startswith("@"):
+                    real_name, version = inner.split("@", 1)
+                elif inner.startswith("@") and "@" in inner[1:]:
+                    idx = inner.index("@", 1)
+                    real_name, version = inner[:idx], inner[idx + 1 :]
+            if version and (real_name, version) not in seen:
+                seen.add((real_name, version))
                 resolved = str(entry.get("resolved") or "")
                 warnings = []
-                url_warn = _check_resolved_url(resolved)
+                url_warn = _check_resolved_url(resolved, expected_name=real_name)
                 if url_warn:
                     warnings.append(url_warn)
                 results.append(
                     LockedPackage(
-                        name=name,
+                        name=real_name,
                         version=version,
                         integrity=str(entry.get("integrity") or ""),
                         resolved_url=resolved,
@@ -190,8 +216,12 @@ def parse_pnpm_lock_yaml(path: Path) -> list[LockedPackage]:
         res_dict = resolution if isinstance(resolution, dict) else {}
         integrity = str(res_dict.get("integrity") or "")
         tarball = str(res_dict.get("tarball") or "")
+        res_type = str(res_dict.get("type") or "").lower()
         warnings: list[str] = []
-        url_warn = _check_resolved_url(tarball)
+        if res_type in {"git", "directory"}:
+            repo_or_dir = str(res_dict.get("repo") or res_dict.get("directory") or res_type)
+            warnings.append(f"Non-registry pnpm resolution ({res_type}): {repo_or_dir}")
+        url_warn = _check_resolved_url(tarball or str(res_dict.get("repo") or ""), expected_name=name)
         if url_warn:
             warnings.append(url_warn)
 
@@ -210,10 +240,14 @@ def parse_pnpm_lock_yaml(path: Path) -> list[LockedPackage]:
 
 
 def _extract_yarn_pkg_name(header_spec: str) -> str | None:
-    """Extract package name from Yarn header key like `lodash@^4.17.0` or `@scope/pkg@npm:^1.0.0`."""
+    """Extract package name from Yarn header key like `lodash@^4.17.0` or `alias@npm:evil-pkg@^1.0.0`."""
     first = header_spec.split(",", 1)[0].strip().strip("'\"")
     if not first:
         return None
+    if "@npm:" in first:
+        _, right = first.split("@npm:", 1)
+        if right and (right.startswith("@") or right[0].isalpha()):
+            first = right
     if first.startswith("@"):
         if "/" not in first:
             return None
@@ -248,7 +282,7 @@ def parse_yarn_lock(path: Path) -> list[LockedPackage]:
                         continue
                     seen.add((name, version))
                     warnings: list[str] = []
-                    if "@http" in resolution or "@git" in resolution:
+                    if "@npm:" not in resolution and "@workspace:" not in resolution:
                         warnings.append(f"Non-registry Yarn resolution: {resolution}")
                     results.append(
                         LockedPackage(
@@ -381,7 +415,7 @@ def parse_bun_lock(path: Path) -> list[LockedPackage]:
         resolved = str(tuple_val[1]) if len(tuple_val) > 1 and isinstance(tuple_val[1], str) else ""
         integrity = str(tuple_val[3]) if len(tuple_val) > 3 and isinstance(tuple_val[3], str) else ""
         warnings: list[str] = []
-        url_warn = _check_resolved_url(resolved)
+        url_warn = _check_resolved_url(resolved, expected_name=name) or _check_resolved_url(version, expected_name=name)
         if url_warn:
             warnings.append(url_warn)
 

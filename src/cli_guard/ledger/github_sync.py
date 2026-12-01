@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,6 +55,86 @@ def _gh_headers(token: str) -> dict[str, str]:
     }
 
 
+def _git_blob_sha(content: bytes) -> str:
+    header = f"blob {len(content)}\0".encode("ascii")
+    return hashlib.sha1(header + content).hexdigest()
+
+
+def _fetch_remote_tree(client: httpx.Client, repo: str) -> dict[str, str]:
+    """Fetch remote `{path: blob_sha}` map in 1 request so unchanged `.ots`/reveals skip GET calls."""
+    try:
+        resp = client.get(f"{GITHUB_API_BASE}/repos/{repo}/git/trees/HEAD", params={"recursive": "1"})
+        if resp.status_code != 200:
+            return {}
+        out: dict[str, str] = {}
+        for item in resp.json().get("tree") or []:
+            if isinstance(item, dict) and item.get("type") == "blob" and item.get("path") and item.get("sha"):
+                out[str(item["path"])] = str(item["sha"])
+        return out
+    except Exception:
+        return {}
+
+
+def _ots_rank(status: str) -> int:
+    return {"confirmed": 4, "pending": 3, "unstamped": 2, "stamp_failed": 1, "error": 1}.get(status, 0)
+
+
+def _merge_remote_ledger_jsonl(
+    client: httpx.Client,
+    repo: str,
+    local_bytes: bytes,
+    *,
+    remote_blob_sha: str | None = None,
+) -> bytes:
+    """Union remote and local `ledger.jsonl` rows by `finding_id` so multi-PC pushes never clobber data."""
+    try:
+        remote_bytes = b""
+        if remote_blob_sha:
+            bresp = client.get(f"{GITHUB_API_BASE}/repos/{repo}/git/blobs/{remote_blob_sha}")
+            if bresp.status_code == 200:
+                b64 = (bresp.json().get("content") or "").replace("\n", "")
+                if b64:
+                    remote_bytes = base64.b64decode(b64)
+        else:
+            cresp = client.get(f"{GITHUB_API_BASE}/repos/{repo}/contents/ledger.jsonl")
+            if cresp.status_code == 200:
+                b64 = (cresp.json().get("content") or "").replace("\n", "")
+                if b64:
+                    remote_bytes = base64.b64decode(b64)
+        if not remote_bytes:
+            return local_bytes
+
+        merged: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for raw_blob in (remote_bytes, local_bytes):
+            for line in raw_blob.decode("utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                fid = str(obj.get("finding_id") or "").strip()
+                if not fid:
+                    continue
+                if fid not in merged:
+                    merged[fid] = obj
+                    order.append(fid)
+                else:
+                    cur = merged[fid]
+                    # Keep highest OTS status and revealed metadata
+                    if _ots_rank(str(obj.get("ots_status") or "")) >= _ots_rank(str(cur.get("ots_status") or "")):
+                        merged[fid] = {**cur, **obj}
+                    elif obj.get("status") == "revealed" and cur.get("status") != "revealed":
+                        merged[fid] = {**cur, **obj}
+        if not order:
+            return local_bytes
+        return ("".join(json.dumps(merged[fid]) + "\n" for fid in order)).encode("utf-8")
+    except Exception:
+        return local_bytes
+
+
 def _put_github_file(
     client: httpx.Client,
     *,
@@ -62,38 +144,43 @@ def _put_github_file(
     message: str,
     branch: str | None = None,
 ) -> dict[str, Any]:
-    """Create or update a file via GitHub Contents API (idempotent via existing blob SHA)."""
+    """Create or update a file via GitHub Contents API (idempotent via existing blob SHA + 409 retry)."""
     url = f"{GITHUB_API_BASE}/repos/{repo}/contents/{path}"
     params = {"ref": branch} if branch else None
-    existing_sha: str | None = None
 
-    get_resp = client.get(url, params=params)
-    if get_resp.status_code == 200:
-        data = get_resp.json()
-        existing_sha = data.get("sha")
-        existing_b64 = (data.get("content") or "").replace("\n", "")
-        if existing_b64 and base64.b64encode(content_bytes).decode("ascii") == existing_b64:
-            return {"unchanged": True, "path": path}
-    elif get_resp.status_code not in {404}:
-        raise GitHubSyncError(
-            f"GitHub GET {url} failed ({get_resp.status_code}): {get_resp.text[:300]}"
-        )
+    for attempt in range(2):
+        existing_sha: str | None = None
+        get_resp = client.get(url, params=params)
+        if get_resp.status_code == 200:
+            data = get_resp.json()
+            existing_sha = data.get("sha")
+            existing_b64 = (data.get("content") or "").replace("\n", "")
+            if existing_b64 and base64.b64encode(content_bytes).decode("ascii") == existing_b64:
+                return {"unchanged": True, "path": path}
+        elif get_resp.status_code not in {404}:
+            raise GitHubSyncError(
+                f"GitHub GET {url} failed ({get_resp.status_code}): {get_resp.text[:300]}"
+            )
 
-    payload: dict[str, Any] = {
-        "message": message,
-        "content": base64.b64encode(content_bytes).decode("ascii"),
-    }
-    if existing_sha:
-        payload["sha"] = existing_sha
-    if branch:
-        payload["branch"] = branch
+        payload: dict[str, Any] = {
+            "message": message,
+            "content": base64.b64encode(content_bytes).decode("ascii"),
+        }
+        if existing_sha:
+            payload["sha"] = existing_sha
+        if branch:
+            payload["branch"] = branch
 
-    put_resp = client.put(url, json=payload)
-    if put_resp.status_code not in {200, 201}:
+        put_resp = client.put(url, json=payload)
+        if put_resp.status_code in {200, 201}:
+            return put_resp.json()
+        if put_resp.status_code == 409 and attempt == 0:
+            time.sleep(0.2)
+            continue
         raise GitHubSyncError(
             f"GitHub PUT {url} failed ({put_resp.status_code}): {put_resp.text[:300]}"
         )
-    return put_resp.json()
+    return {"unchanged": True, "path": path}
 
 
 def ensure_public_ledger_repo(
@@ -102,7 +189,7 @@ def ensure_public_ledger_repo(
     *,
     timeout: float = 20.0,
 ) -> dict[str, Any]:
-    """Verify `owner/cli-guard-ledger` exists on GitHub, creating it publicly under the authed user if missing."""
+    """Verify `owner/cli-guard-ledger` exists on GitHub, creating it publicly if missing."""
     headers = _gh_headers(token)
     with httpx.Client(headers=headers, timeout=timeout) as client:
         check = client.get(f"{GITHUB_API_BASE}/repos/{repo}")
@@ -113,16 +200,21 @@ def ensure_public_ledger_repo(
                 f"Could not access repo `{repo}` ({check.status_code}): {check.text[:300]}"
             )
 
-        repo_name = repo.split("/")[-1]
-        create_resp = client.post(
-            f"{GITHUB_API_BASE}/user/repos",
-            json={
-                "name": repo_name,
-                "description": "Public timestamped salted SHA-256 commitment ledger and Bitcoin OpenTimestamps proofs from cli-guard.",
-                "private": False,
-                "auto_init": True,
-            },
+        owner, repo_name = repo.split("/", 1) if "/" in repo else ("", repo)
+        create_body = {
+            "name": repo_name,
+            "description": "Public timestamped salted SHA-256 commitment ledger and Bitcoin OpenTimestamps proofs from cli-guard.",
+            "private": False,
+            "auto_init": True,
+        }
+        me = client.get(f"{GITHUB_API_BASE}/user")
+        me_login = str(me.json().get("login") or "") if me.status_code == 200 else ""
+        endpoint = (
+            f"{GITHUB_API_BASE}/orgs/{owner}/repos"
+            if (owner and me_login and owner.lower() != me_login.lower())
+            else f"{GITHUB_API_BASE}/user/repos"
         )
+        create_resp = client.post(endpoint, json=create_body)
         if create_resp.status_code not in {200, 201}:
             raise GitHubSyncError(
                 f"Failed creating public ledger repo `{repo}` ({create_resp.status_code}): {create_resp.text[:300]}"
@@ -190,17 +282,29 @@ def push_ledger_to_github(
 
     headers = _gh_headers(token)
     with httpx.Client(headers=headers, timeout=timeout) as client:
+        remote_tree = _fetch_remote_tree(client, repo)
         for remote_path, local_path, commit_msg in files_to_sync:
             # Explicit hard guard against leaking private secrets
             if "ledger_secrets" in str(local_path) or local_path.name.endswith(".secret.json"):
                 result.errors.append(f"Blocked unsafe upload attempt: {local_path}")
                 continue
             try:
+                content_bytes = local_path.read_bytes()
+                if remote_path == "ledger.jsonl" and remote_tree.get("ledger.jsonl"):
+                    content_bytes = _merge_remote_ledger_jsonl(
+                        client,
+                        repo,
+                        content_bytes,
+                        remote_blob_sha=remote_tree.get("ledger.jsonl"),
+                    )
+                if remote_tree and remote_tree.get(remote_path) == _git_blob_sha(content_bytes):
+                    result.skipped_files.append(remote_path)
+                    continue
                 resp = _put_github_file(
                     client,
                     repo=repo,
                     path=remote_path,
-                    content_bytes=local_path.read_bytes(),
+                    content_bytes=content_bytes,
                     message=commit_msg,
                 )
                 if resp.get("unchanged"):
@@ -212,6 +316,9 @@ def push_ledger_to_github(
 
         for remote_path, payload_bytes, commit_msg in inline_uploads:
             try:
+                if remote_tree and remote_tree.get(remote_path) == _git_blob_sha(payload_bytes):
+                    result.skipped_files.append(remote_path)
+                    continue
                 resp = _put_github_file(
                     client,
                     repo=repo,
@@ -265,9 +372,11 @@ def build_openssf_pr_artifacts(
     excerpt_md = ""
     if excerpts:
         first = excerpts[0]
+        fname = str(first.get("file") or "")
+        lang = "python" if fname.endswith((".py", ".pyw", ".pth")) else "js"
         excerpt_md = (
-            f"\n### Key Preserved Excerpt (`{first.get('file')}:{first.get('start_line')}`)\n"
-            f"```js\n{str(first.get('excerpt', ''))[:1200]}\n```\n"
+            f"\n### Key Preserved Excerpt (`{fname}:{first.get('start_line')}`)\n"
+            f"```{lang}\n{str(first.get('excerpt', ''))[:1200]}\n```\n"
         )
 
     pr_body = (
@@ -302,6 +411,7 @@ def submit_openssf_pr(
     fdata = ledger.load_finding(finding_id)
     assert fdata is not None
     rep = fdata["report"]
+    eco = str(rep.get("ecosystem") or "npm").lower()
     pkg_name = str(rep["name"])
     version = str(rep["version"])
     branch_name = f"cg-report/{finding_id}"
@@ -365,16 +475,38 @@ def submit_openssf_pr(
                         raise GitHubSyncError(
                             f"Failed creating fork of `{upstream_repo}` ({fork_create.status_code}): {fork_create.text[:250]}"
                         )
+                    for _ in range(4):
+                        time.sleep(1.5)
+                        if client.get(f"{GITHUB_API_BASE}/repos/{target_fork}/git/ref/heads/{default_branch}").status_code == 200:
+                            break
+                else:
+                    # Keep existing fork aligned with upstream default branch before creating branch
+                    client.post(
+                        f"{GITHUB_API_BASE}/repos/{target_fork}/merge-upstream",
+                        json={"branch": default_branch},
+                    )
 
         # 4. Create report branch on fork
         br_resp = client.post(
             f"{GITHUB_API_BASE}/repos/{target_fork}/git/refs",
             json={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
         )
-        if br_resp.status_code not in {200, 201, 422}:
-            raise GitHubSyncError(
-                f"Failed creating branch `{branch_name}` on `{target_fork}` ({br_resp.status_code}): {br_resp.text[:250]}"
-            )
+        if br_resp.status_code not in {200, 201}:
+            if br_resp.status_code == 422:
+                # 422 can mean branch already exists OR base_sha missing on fork — verify ref exists
+                ref_check = client.get(
+                    f"{GITHUB_API_BASE}/repos/{target_fork}/git/ref/heads/{branch_name}"
+                )
+                if ref_check.status_code == 200:
+                    pass
+                else:
+                    raise GitHubSyncError(
+                        f"Failed creating branch `{branch_name}` on `{target_fork}` (422): {br_resp.text[:250]}"
+                    )
+            else:
+                raise GitHubSyncError(
+                    f"Failed creating branch `{branch_name}` on `{target_fork}` ({br_resp.status_code}): {br_resp.text[:250]}"
+                )
 
         # 5. Commit OSV JSON report onto the branch
         _put_github_file(
@@ -382,7 +514,7 @@ def submit_openssf_pr(
             repo=target_fork,
             path=rel_path,
             content_bytes=(json.dumps(osv_doc, indent=2) + "\n").encode("utf-8"),
-            message=f"Add malicious package report for npm/{pkg_name}@{version}",
+            message=f"Add malicious package report for {eco}/{pkg_name}@{version}",
             branch=branch_name,
         )
 

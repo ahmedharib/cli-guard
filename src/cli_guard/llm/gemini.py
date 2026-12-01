@@ -41,22 +41,25 @@ class GeminiProvider(LLMProvider):
 
         system_parts: list[str] = []
         contents: list[dict[str, Any]] = []
+        def _append_user_parts(new_parts: list[dict[str, Any]]) -> None:
+            if contents and contents[-1]["role"] == "user":
+                contents[-1]["parts"].extend(new_parts)
+            else:
+                contents.append({"role": "user", "parts": new_parts})
+
         for msg in messages:
             if msg.role == "system":
                 system_parts.append(msg.content)
             elif msg.role == "tool":
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "functionResponse": {
-                                    "name": msg.name or "tool",
-                                    "response": {"result": msg.content},
-                                }
+                _append_user_parts(
+                    [
+                        {
+                            "functionResponse": {
+                                "name": msg.name or "tool",
+                                "response": {"result": msg.content},
                             }
-                        ],
-                    }
+                        }
+                    ]
                 )
             elif msg.role == "assistant" and msg.tool_calls:
                 parts: list[dict[str, Any]] = []
@@ -69,7 +72,10 @@ class GeminiProvider(LLMProvider):
                 contents.append({"role": "model", "parts": parts})
             else:
                 role = "model" if msg.role == "assistant" else "user"
-                contents.append({"role": role, "parts": [{"text": msg.content}]})
+                if role == "user":
+                    _append_user_parts([{"text": msg.content}])
+                else:
+                    contents.append({"role": role, "parts": [{"text": msg.content}]})
 
         gen_config: dict[str, Any] = {
             "temperature": temperature,
@@ -105,7 +111,7 @@ class GeminiProvider(LLMProvider):
             with httpx.Client(timeout=self.timeout) as client:
                 resp = client.post(
                     url,
-                    params={"key": self.api_key},
+                    headers={"x-goog-api-key": self.api_key},
                     json=payload,
                 )
         except httpx.HTTPError as exc:
@@ -114,9 +120,12 @@ class GeminiProvider(LLMProvider):
         if resp.status_code >= 400:
             raise LLMError(f"[gemini] API error {resp.status_code}: {resp.text[:400]}")
 
-        data = resp.json()
-        candidates = data.get("candidates") or []
-        if not candidates:
+        try:
+            data = resp.json()
+            candidates = data.get("candidates") or []
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise LLMError(f"[gemini] Malformed JSON response: {exc}") from exc
+        if not candidates or not isinstance(candidates[0], dict):
             raise LLMError(f"[gemini] No candidates returned: {data}")
 
         parts = (candidates[0].get("content") or {}).get("parts") or []

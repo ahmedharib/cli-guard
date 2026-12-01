@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
-from cli_guard.ecosystems.npm.resolver import parse_npm_spec
+from cli_guard.ecosystems.npm.lockfile import STANDARD_NPM_HOSTS
+from cli_guard.ecosystems.npm.resolver import is_external_dep_spec, parse_npm_spec
 from cli_guard.models import PackageSpec
 
 SUPPORTED_MANAGERS: frozenset[str] = frozenset({"npm", "npx", "pnpm", "yarn", "bun", "bunx"})
@@ -30,17 +33,49 @@ _FLAGS_WITH_VALUE: frozenset[str] = frozenset(
         "--config",
         "--store-dir",
         "--virtual-store-dir",
+        "--omit",
+        "--include",
+        "--proxy",
+        "--https-proxy",
+        "--os",
+        "--cpu",
+        "--script-shell",
+        "--before",
+        "--install-strategy",
     }
 )
 
 _NPX_PKG_FLAGS: frozenset[str] = frozenset({"-p", "--package"})
+_DIR_FLAGS: frozenset[str] = frozenset({"--prefix", "-C", "--dir", "--cwd"})
 
 _NPM_INSTALL_CMDS: frozenset[str] = frozenset(
-    {"install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "add", "ci", "update", "up", "upgrade"}
+    {
+        "install",
+        "i",
+        "in",
+        "ins",
+        "inst",
+        "insta",
+        "instal",
+        "isnt",
+        "isnta",
+        "isntal",
+        "add",
+        "ci",
+        "clean-install",
+        "ic",
+        "it",
+        "install-test",
+        "cit",
+        "install-ci-test",
+        "update",
+        "up",
+        "upgrade",
+    }
 )
 _PNPM_INSTALL_CMDS: frozenset[str] = frozenset({"install", "i", "add", "up", "update"})
 _YARN_INSTALL_CMDS: frozenset[str] = frozenset({"install", "add", "up", "upgrade"})
-_BUN_INSTALL_CMDS: frozenset[str] = frozenset({"install", "i", "add", "update"})
+_BUN_INSTALL_CMDS: frozenset[str] = frozenset({"install", "i", "add", "ci", "update"})
 
 
 @dataclass(slots=True)
@@ -51,6 +86,59 @@ class InterceptedCommand:
     use_project_manifest: bool = False
     ignore_scripts: bool = False
     raw_args: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    effective_cwd: Path | None = None
+
+
+def _check_npm_registry_url(url: str) -> str | None:
+    host = (urlparse(url).hostname or "").lower()
+    if host and host not in STANDARD_NPM_HOSTS:
+        return f"Non-standard npm registry specified: {url}"
+    return None
+
+
+def _scan_dir_and_registry(
+    args: list[str],
+    base_cwd: Path,
+) -> tuple[Path, list[str]]:
+    eff_cwd = base_cwd
+    warnings: list[str] = []
+    env_reg = os.environ.get("NPM_CONFIG_REGISTRY") or os.environ.get("npm_config_registry") or ""
+    if env_reg:
+        w = _check_npm_registry_url(env_reg)
+        if w:
+            warnings.append(f"Env NPM_CONFIG_REGISTRY -> {w}")
+
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok in _DIR_FLAGS and i + 1 < n:
+            cand = Path(args[i + 1])
+            eff_cwd = cand if cand.is_absolute() else (eff_cwd / cand)
+            i += 2
+            continue
+        if any(tok.startswith(f"{df}=") for df in _DIR_FLAGS):
+            cand = Path(tok.split("=", 1)[1])
+            eff_cwd = cand if cand.is_absolute() else (eff_cwd / cand)
+            i += 1
+            continue
+        if tok == "--registry" and i + 1 < n:
+            w = _check_npm_registry_url(args[i + 1])
+            if w:
+                warnings.append(w)
+            i += 2
+            continue
+        if tok.startswith("--registry="):
+            w = _check_npm_registry_url(tok.split("=", 1)[1])
+            if w:
+                warnings.append(w)
+            i += 1
+            continue
+        i += 1
+    return eff_cwd, warnings
 
 
 def _extract_positional_args(
@@ -71,7 +159,7 @@ def _extract_positional_args(
     while i < n:
         tok = args[i]
         if tok == "--" and not after_double_dash:
-            if allow_target_after_double_dash and not positionals and not explicit_pkg_flags:
+            if allow_target_after_double_dash:
                 after_double_dash = True
                 i += 1
                 continue
@@ -87,6 +175,12 @@ def _extract_positional_args(
                 continue
             if capture_pkg_flags and tok.startswith("--package="):
                 explicit_pkg_flags.append(tok.split("=", 1)[1])
+                i += 1
+                continue
+            if capture_pkg_flags and tok.startswith("-p") and len(tok) > 2:
+                val = tok[3:] if tok.startswith("-p=") else tok[2:]
+                if val:
+                    explicit_pkg_flags.append(val)
                 i += 1
                 continue
             if tok in _FLAGS_WITH_VALUE and i + 1 < n:
@@ -125,7 +219,7 @@ def load_specs_from_package_json(cwd: Path) -> list[PackageSpec]:
             if not isinstance(ver, str) or name in seen:
                 continue
             seen.add(name)
-            raw = f"{name}@{ver}" if not ver.startswith(("npm:", "http", "git", "file:", "link:")) else ver
+            raw = ver if (ver.startswith(("npm:", "http", "git", "file:", "link:")) or is_external_dep_spec(ver)) else f"{name}@{ver}"
             try:
                 spec = parse_npm_spec(raw)
                 specs.append(spec)
@@ -145,10 +239,13 @@ def parse_package_manager_command(
     if pm not in SUPPORTED_MANAGERS:
         return InterceptedCommand(manager=pm, action="passthrough", raw_args=args)
 
+    base_cwd = cwd or Path.cwd()
+    eff_cwd, cmd_warnings = _scan_dir_and_registry(args, base_cwd)
+
     # Direct runners: `npx <pkg> ...` and `bunx <pkg> ...`
     if pm in {"npx", "bunx"}:
-        if not args or any(a in {"-h", "--help", "-v", "--version"} for a in args[:2]):
-            return InterceptedCommand(manager=pm, action="passthrough", raw_args=args)
+        if not args or args[0] in {"-h", "--help", "-v", "--version"}:
+            return InterceptedCommand(manager=pm, action="passthrough", raw_args=args, effective_cwd=eff_cwd)
         raw_specs, ignore_scripts = _extract_positional_args(
             args,
             capture_pkg_flags=True,
@@ -162,6 +259,8 @@ def parse_package_manager_command(
             specs=specs,
             ignore_scripts=ignore_scripts,
             raw_args=args,
+            warnings=cmd_warnings,
+            effective_cwd=eff_cwd,
         )
 
     # Locate subcommand (skipping leading global flags like `--cwd dir`)
@@ -175,7 +274,7 @@ def parse_package_manager_command(
             continue
         if tok.startswith("-"):
             if tok in {"-v", "--version", "-h", "--help"}:
-                return InterceptedCommand(manager=pm, action="passthrough", raw_args=args)
+                return InterceptedCommand(manager=pm, action="passthrough", raw_args=args, effective_cwd=eff_cwd)
             i += 1
             continue
         subcmd = tok.lower()
@@ -184,17 +283,19 @@ def parse_package_manager_command(
 
     # Bare `yarn` with no subcommand runs `yarn install`!
     if pm == "yarn" and subcmd is None:
-        manifest_specs = load_specs_from_package_json(cwd or Path.cwd())
+        manifest_specs = load_specs_from_package_json(eff_cwd)
         return InterceptedCommand(
             manager=pm,
             action="install",
             specs=manifest_specs,
             use_project_manifest=True,
             raw_args=args,
+            warnings=cmd_warnings,
+            effective_cwd=eff_cwd,
         )
 
     if subcmd is None:
-        return InterceptedCommand(manager=pm, action="passthrough", raw_args=args)
+        return InterceptedCommand(manager=pm, action="passthrough", raw_args=args, effective_cwd=eff_cwd)
 
     rest = args[subcmd_idx + 1 :]
 
@@ -217,17 +318,20 @@ def parse_package_manager_command(
             specs=specs,
             ignore_scripts=ignore_scripts,
             raw_args=args,
+            warnings=cmd_warnings,
+            effective_cwd=eff_cwd,
         )
 
-    # `npm create <foo>` / `pnpm create <foo>` / `yarn create <foo>` / `bun create <foo>`
-    if subcmd == "create":
+    # `npm create/init <foo>` / `pnpm create <foo>` / `yarn create <foo>` / `bun create <foo>`
+    if subcmd == "create" or (pm == "npm" and subcmd == "init"):
         raw_specs, ignore_scripts = _extract_positional_args(
-            rest, stop_after_first_positional=True
+            rest, stop_after_first_positional=True, allow_target_after_double_dash=True
         )
         specs: list[PackageSpec] = []
         for s in raw_specs:
-            # npm `create foo` resolves to `create-foo` (or `@scope/create-foo`)
-            if s.startswith("@") and "/" in s:
+            if s.startswith("@") and "/" not in s:
+                prefixed = f"{s}/create"
+            elif s.startswith("@") and "/" in s:
                 scope, tail = s.split("/", 1)
                 prefixed = f"{scope}/create-{tail}" if not tail.startswith("create-") else s
             else:
@@ -239,9 +343,11 @@ def parse_package_manager_command(
             specs=specs,
             ignore_scripts=ignore_scripts,
             raw_args=args,
+            warnings=cmd_warnings,
+            effective_cwd=eff_cwd,
         )
 
-    # Standard install / add / ci commands
+    # Standard install / add / ci / update commands
     install_map = {
         "npm": _NPM_INSTALL_CMDS,
         "pnpm": _PNPM_INSTALL_CMDS,
@@ -249,7 +355,9 @@ def parse_package_manager_command(
         "bun": _BUN_INSTALL_CMDS,
     }
     if subcmd in install_map.get(pm, set()):
-        raw_specs, ignore_scripts = _extract_positional_args(rest)
+        raw_specs, ignore_scripts = _extract_positional_args(
+            rest, allow_target_after_double_dash=True
+        )
         if raw_specs:
             specs = [parse_npm_spec(s, is_exec_target=False) for s in raw_specs]
             return InterceptedCommand(
@@ -259,15 +367,22 @@ def parse_package_manager_command(
                 use_project_manifest=False,
                 ignore_scripts=ignore_scripts,
                 raw_args=args,
+                warnings=cmd_warnings,
+                effective_cwd=eff_cwd,
             )
-        manifest_specs = load_specs_from_package_json(cwd or Path.cwd())
+        manifest_specs = load_specs_from_package_json(eff_cwd)
+        is_upgrade = subcmd in {"update", "up", "upgrade"}
         return InterceptedCommand(
             manager=pm,
             action="install",
             specs=manifest_specs,
-            use_project_manifest=True,
+            use_project_manifest=not is_upgrade,
             ignore_scripts=ignore_scripts,
             raw_args=args,
+            warnings=cmd_warnings,
+            effective_cwd=eff_cwd,
         )
 
-    return InterceptedCommand(manager=pm, action="passthrough", raw_args=args)
+    return InterceptedCommand(
+        manager=pm, action="passthrough", raw_args=args, warnings=cmd_warnings, effective_cwd=eff_cwd
+    )

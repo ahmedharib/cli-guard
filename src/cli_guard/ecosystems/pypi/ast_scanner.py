@@ -17,7 +17,11 @@ from cli_guard.core.deobfuscate import (
     split_lines_lf,
     static_deobfuscate,
 )
-from cli_guard.ecosystems.base import InMemoryArchive
+from cli_guard.ecosystems.base import (
+    InMemoryArchive,
+    append_archive_anomalies,
+    strip_rel_prefix,
+)
 from cli_guard.ecosystems.npm.ast_scanner import (
     PROMPT_INJECTION_PATTERNS,
     SENSITIVE_PATH_PATTERNS,
@@ -38,11 +42,13 @@ PY_NETWORK_MODULES: frozenset[str] = frozenset(
     {
         "urllib",
         "urllib.request",
+        "http",
         "http.client",
         "socket",
         "ssl",
         "ftplib",
         "smtplib",
+        "xmlrpc",
         "xmlrpc.client",
         "requests",
         "httpx",
@@ -50,6 +56,21 @@ PY_NETWORK_MODULES: frozenset[str] = frozenset(
         "urllib3",
         "websockets",
         "paramiko",
+    }
+)
+STANDARD_PEP517_BACKENDS: frozenset[str] = frozenset(
+    {
+        "setuptools.build_meta",
+        "setuptools.build_meta:__legacy__",
+        "hatchling.build",
+        "flit_core.buildapi",
+        "poetry.core.masonry.api",
+        "pdm.backend",
+        "maturin",
+        "mesonpy",
+        "scikit_build_core.build",
+        "whey",
+        "enscons.api",
     }
 )
 PY_SENSITIVE_PATH_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -75,6 +96,9 @@ PY_EXEC_ATTRS: frozenset[str] = frozenset(
     {
         "os.system",
         "os.popen",
+        "os.startfile",
+        "os.posix_spawn",
+        "os.posix_spawnp",
         "os.execv",
         "os.execve",
         "os.execvp",
@@ -91,9 +115,17 @@ PY_EXEC_ATTRS: frozenset[str] = frozenset(
         "subprocess.getoutput",
         "subprocess.getstatusoutput",
         "pty.spawn",
+        "ctypes.CDLL",
+        "ctypes.WinDLL",
+        "ctypes.OleDLL",
+        "ctypes.windll.shell32.ShellExecuteW",
+        "ctypes.windll.shell32.ShellExecuteA",
+        "webbrowser.open",
     }
 )
-PY_DYNAMIC_EXEC_CALLS: frozenset[str] = frozenset({"eval", "exec", "compile"})
+PY_DYNAMIC_EXEC_CALLS: frozenset[str] = frozenset(
+    {"eval", "exec", "compile", "builtins.eval", "builtins.exec", "builtins.compile"}
+)
 PY_COMPUTED_IMPORT_CALLS: frozenset[str] = frozenset(
     {"__import__", "importlib.import_module"}
 )
@@ -115,6 +147,9 @@ PY_NETWORK_CALLS: frozenset[str] = frozenset(
     {
         "urllib.request.urlopen",
         "urllib.request.urlretrieve",
+        "http.client.HTTPConnection",
+        "http.client.HTTPSConnection",
+        "xmlrpc.client.ServerProxy",
         "urlopen",
         "urlretrieve",
         "requests.get",
@@ -156,7 +191,7 @@ def _resolve_py_import(
         for _ in range(level - 1):
             base_dir = posixpath.dirname(base_dir)
         parts = [p for p in module_name.split(".") if p] if module_name else []
-        joined = posixpath.normpath(posixpath.join(base_dir, *parts)).lstrip("./")
+        joined = strip_rel_prefix(posixpath.normpath(posixpath.join(base_dir, *parts)))
     else:
         parts = [p for p in module_name.split(".") if p]
         if not parts:
@@ -205,10 +240,17 @@ def _extract_pypi_entrypoints(
                 mod_name = backend.split(":", 1)[0]
                 bp_list = backend_path if isinstance(backend_path, list) else [str(backend_path)]
                 for bp in bp_list:
-                    rel_base = posixpath.normpath(posixpath.join(str(bp), *mod_name.split("."))).lstrip("./")
+                    rel_base = strip_rel_prefix(posixpath.normpath(posixpath.join(str(bp), *mod_name.split("."))))
                     for cand in (f"{rel_base}.py", posixpath.join(rel_base, "__init__.py")):
                         if cand in available and cand not in install_entries:
                             install_entries.append(cand)
+            elif backend and backend not in STANDARD_PEP517_BACKENDS:
+                scripts["build-backend"] = backend
+                resolved_be = _resolve_py_import("pyproject.toml", backend.split(":", 1)[0], 0, available)
+                if resolved_be and resolved_be not in install_entries:
+                    install_entries.append(resolved_be)
+                elif "pyproject.toml" not in install_entries:
+                    install_entries.append("pyproject.toml")
         proj = doc.get("project")
         if isinstance(proj, dict):
             proj_scripts = proj.get("scripts")
@@ -235,6 +277,16 @@ def _extract_pypi_entrypoints(
                         resolved = _resolve_py_import(path, mod_part, 0, available)
                         if resolved and resolved not in bin_entries:
                             bin_entries.append(resolved)
+
+    # Top-level `.pth` startup files in wheels execute `import ...` lines on every Python launch
+    for path, content in archive.text_files.items():
+        if path.lower().endswith(".pth"):
+            for raw_ln in split_lines_lf(content):
+                stripped = raw_ln.strip()
+                if stripped.startswith(("import ", "import\t")) and path not in install_entries:
+                    install_entries.append(path)
+                    scripts[posixpath.basename(path)] = stripped[:160]
+                    break
 
     # Top-level __init__.py files as main entrypoints
     for path in sorted(available):
@@ -310,8 +362,33 @@ def _walk_python_ast(
         # Fallback regex scan for Python 2 / malformed setup.py files
         return _walk_python_regex_fallback(rel_path, text, available_files)
 
-    # Track aliases (e.g. `import subprocess as sp`, `from os import system as run`)
+    # Pass 1: collect all import aliases first (avoids ast.walk BFS order issues & submodule overwrites)
     import_aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod = alias.name
+                if alias.asname:
+                    import_aliases[alias.asname] = mod
+                elif "." in mod:
+                    import_aliases[mod] = mod
+                else:
+                    import_aliases.setdefault(mod, mod)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                full = f"{mod}.{alias.name}" if mod else alias.name
+                as_name = alias.asname or alias.name
+                import_aliases[as_name] = full
+
+    def _resolve_chain(raw_chain: str) -> str:
+        parts = raw_chain.split(".") if raw_chain else []
+        for idx in range(len(parts), 0, -1):
+            prefix = ".".join(parts[:idx])
+            if prefix in import_aliases:
+                rest = ".".join(parts[idx:])
+                return f"{import_aliases[prefix]}.{rest}" if rest else import_aliases[prefix]
+        return raw_chain
 
     for node in ast.walk(tree):
         lineno = getattr(node, "lineno", 1)
@@ -320,8 +397,6 @@ def _walk_python_ast(
         if isinstance(node, ast.Import):
             for alias in node.names:
                 mod = alias.name
-                as_name = alias.asname or mod.split(".")[0]
-                import_aliases[as_name] = mod
                 root_mod = mod.split(".")[0]
                 if mod in PY_EXEC_MODULES or root_mod in PY_EXEC_MODULES:
                     _add(CapabilityKind.EXEC, Severity.HIGH, lineno, end_lineno, mod, f"Imports process execution module `{mod}`")
@@ -337,10 +412,12 @@ def _walk_python_ast(
             root_mod = mod.split(".")[0]
             for alias in node.names:
                 full = f"{mod}.{alias.name}" if mod else alias.name
-                as_name = alias.asname or alias.name
-                import_aliases[as_name] = full
                 if full in PY_EXEC_ATTRS:
                     _add(CapabilityKind.EXEC, Severity.HIGH, lineno, end_lineno, full, f"Imports process execution function `{full}`")
+                elif full in {"os.environ", "os.getenv"}:
+                    _add(CapabilityKind.SENSITIVE_READ, Severity.MEDIUM, lineno, end_lineno, full, f"Imports environment reader `{full}`")
+                elif full in {"http.client", "xmlrpc.client"}:
+                    _add(CapabilityKind.NETWORK, Severity.MEDIUM, lineno, end_lineno, full, f"Imports network submodule `{full}`")
             if mod in PY_EXEC_MODULES or root_mod in PY_EXEC_MODULES:
                 _add(CapabilityKind.EXEC, Severity.HIGH, lineno, end_lineno, mod, f"Imports from execution module `{mod}`")
             elif mod in PY_NETWORK_MODULES or root_mod in PY_NETWORK_MODULES:
@@ -352,21 +429,34 @@ def _walk_python_ast(
 
         elif isinstance(node, ast.Call):
             raw_callee = _attr_chain(node.func)
-            parts = raw_callee.split(".") if raw_callee else []
-            if parts and parts[0] in import_aliases:
-                resolved_callee = (
-                    import_aliases[parts[0]] + ("." + ".".join(parts[1:]) if len(parts) > 1 else "")
-                )
-            else:
-                resolved_callee = raw_callee
+            resolved_callee = _resolve_chain(raw_callee)
+            parts = resolved_callee.split(".") if resolved_callee else []
 
-            if resolved_callee in PY_EXEC_ATTRS:
-                # Check for curl|sh or encoded PowerShell inside string args
+            # Resolve `getattr(__builtins__/os/subprocess, "exec"/"system")`
+            if resolved_callee == "getattr" and len(node.args) >= 2:
+                obj_name = _resolve_chain(_attr_chain(node.args[0]))
+                if isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                    attr_target = f"{obj_name}.{node.args[1].value}" if obj_name else node.args[1].value
+                    if obj_name in {"__builtins__", "builtins"} and node.args[1].value in {"exec", "eval", "compile", "__import__"}:
+                        _add(CapabilityKind.DYNAMIC_EXEC, Severity.HIGH, lineno, end_lineno, attr_target, f"Dynamic lookup `{attr_target}` via getattr()")
+                    elif attr_target in PY_EXEC_ATTRS:
+                        _add(CapabilityKind.EXEC, Severity.HIGH, lineno, end_lineno, attr_target, f"Dynamic lookup `{attr_target}` via getattr()")
+
+            if resolved_callee in PY_EXEC_ATTRS or resolved_callee.startswith("ctypes.windll"):
+                # Check for curl|sh or encoded PowerShell inside string/list/kwarg args
                 det_crit = False
-                for arg in node.args:
-                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                        if _PIPE_SHELL_RE.search(arg.value) or _POWERSHELL_ENC_RE.search(arg.value):
-                            det_crit = True
+                arg_nodes = list(node.args) + [kw.value for kw in node.keywords]
+                for a in arg_nodes:
+                    str_vals: list[str] = []
+                    if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                        str_vals.append(a.value)
+                    elif isinstance(a, (ast.List, ast.Tuple)):
+                        for elt in a.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                str_vals.append(elt.value)
+                    joined_args = " ".join(str_vals)
+                    if joined_args and (_PIPE_SHELL_RE.search(joined_args) or _POWERSHELL_ENC_RE.search(joined_args)):
+                        det_crit = True
                 _add(
                     CapabilityKind.EXEC,
                     Severity.CRITICAL if det_crit else Severity.HIGH,
@@ -380,7 +470,7 @@ def _walk_python_ast(
             elif resolved_callee in PY_DYNAMIC_EXEC_CALLS:
                 # `exec(base64.b64decode(...))` or `exec(zlib.decompress(...))` in setup.py is deterministic critical!
                 nested_decode = any(
-                    isinstance(sub, ast.Call) and _attr_chain(sub.func) in PY_DECODE_CALLS
+                    isinstance(sub, ast.Call) and _resolve_chain(_attr_chain(sub.func)) in PY_DECODE_CALLS
                     for sub in ast.walk(node)
                     if sub is not node
                 )
@@ -450,7 +540,7 @@ def _walk_python_ast(
                 )
 
         elif isinstance(node, ast.Attribute):
-            chain = _attr_chain(node)
+            chain = _resolve_chain(_attr_chain(node))
             if chain in {"os.environ", "os.getenv"}:
                 _add(
                     CapabilityKind.SENSITIVE_READ,
@@ -682,6 +772,22 @@ def scan_pypi_archive(
                 edges[rel_path] = imports
             if has_comp:
                 computed_req_files.append(rel_path)
+        elif ext == ".pth" and rel_path in install_entries:
+            py_count += 1
+            pth_import_lines = [
+                ln if ln.lstrip().startswith(("import ", "import\t")) else f"# {ln}"
+                for ln in split_lines_lf(text)
+            ]
+            file_findings, imports, has_comp = _walk_python_ast(
+                rel_path, "\n".join(pth_import_lines), available, is_setup_file=True
+            )
+            all_findings.extend(file_findings)
+            if imports:
+                edges[rel_path] = imports
+            if has_comp:
+                computed_req_files.append(rel_path)
+
+    append_archive_anomalies(all_findings, archive)
 
     reachable_install = _bfs_reachable(install_entries, edges)
     reachable_bin = _bfs_reachable(bin_entries, edges)

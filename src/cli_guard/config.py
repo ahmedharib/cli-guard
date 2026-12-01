@@ -201,13 +201,15 @@ class Settings:
         model: str | None = None,
         base_url: str | None = None,
         env_file: Path | None = None,
+        load_cwd_env: bool = True,
     ) -> Settings:
         data_dir = default_data_dir()
-        for candidate in (
+        candidates = (
             [env_file]
             if env_file is not None
-            else [Path.cwd() / ".env", data_dir / ".env"]
-        ):
+            else ([Path.cwd() / ".env", data_dir / ".env"] if load_cwd_env else [data_dir / ".env"])
+        )
+        for candidate in candidates:
             try:
                 if candidate.is_file():
                     load_dotenv(candidate, override=False)

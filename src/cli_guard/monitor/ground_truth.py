@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -79,7 +80,10 @@ def check_npm_official_status(
     if resp.status_code >= 400:
         return NpmOfficialStatus(state="error", reason=f"Registry HTTP {resp.status_code}")
 
-    doc = resp.json()
+    try:
+        doc = resp.json()
+    except ValueError as exc:
+        return NpmOfficialStatus(state="error", reason=f"Invalid JSON from registry: {exc}")
     times = doc.get("time") or {}
     unpub = times.get("unpublished")
     if isinstance(unpub, dict):
@@ -149,7 +153,10 @@ def check_pypi_official_status(
     if resp.status_code >= 400:
         return NpmOfficialStatus(state="error", reason=f"PyPI HTTP {resp.status_code}")
 
-    doc = resp.json()
+    try:
+        doc = resp.json()
+    except ValueError as exc:
+        return NpmOfficialStatus(state="error", reason=f"Invalid JSON from PyPI: {exc}")
     releases = doc.get("releases") or {}
     latest = str((doc.get("info") or {}).get("version") or "")
     files = releases.get(version)
@@ -246,17 +253,29 @@ def run_ground_truth_verification(
         if only_flagged
         else None
     )
-    scanned_rows = cache.list_scanned_packages(
-        ecosystem=None,
-        verdicts=verdicts_filter,
-        limit=limit,
-    )
+    scanned_rows = [
+        r
+        for r in cache.list_scanned_packages(
+            ecosystem=None,
+            verdicts=verdicts_filter,
+            limit=limit,
+        )
+        if r.get("verdict") != "skipped"
+    ]
 
     # Include any saved findings not yet in scanned_packages (e.g. imported findings)
-    seen_keys = {(r.get("ecosystem", "npm"), r["name"], r["version"]) for r in scanned_rows}
+    seen_keys = {(str(r.get("ecosystem") or "npm").lower(), r["name"], r["version"]) for r in scanned_rows}
     for fdata in ledger.list_findings():
+        if limit is not None and len(scanned_rows) >= limit:
+            break
         rep = fdata.get("report") or {}
         eco = str(rep.get("ecosystem") or "npm").lower()
+        verdict_val = str(rep.get("verdict") or "suspicious").lower()
+        if only_flagged and verdict_val not in {
+            VerdictLabel.MALICIOUS.value,
+            VerdictLabel.SUSPICIOUS.value,
+        }:
+            continue
         key = (eco, rep.get("name", ""), rep.get("version", ""))
         if key[1] and key[2] and key not in seen_keys:
             seen_keys.add(key)
@@ -269,7 +288,7 @@ def run_ground_truth_verification(
                     "published_at": "",
                     "scanned_at": fdata.get("detected_at_utc", ""),
                     "scan_source": fdata.get("scan_source", "unknown"),
-                    "verdict": rep.get("verdict", "suspicious"),
+                    "verdict": verdict_val,
                     "risk_score": rep.get("risk_score", 0),
                     "layers_run": rep.get("layers_run", []),
                     "summary": rep.get("summary", ""),
@@ -283,9 +302,35 @@ def run_ground_truth_verification(
     ledger_by_id = {e.get("finding_id"): e for e in ledger.list_ledger_entries()}
 
     # Batch query OSV across all scanned packages
-    osv_queries = [(r.get("ecosystem", "npm"), r["name"], r["version"]) for r in scanned_rows]
+    osv_queries = [
+        (str(r.get("ecosystem") or "npm").lower(), r["name"], r["version"])
+        for r in scanned_rows
+    ]
     osv_map = advisories.query_batch(osv_queries)
     osv_time_cache: dict[str, str | None] = {}
+
+    # Check official registry statuses concurrently so large verification sets don't hang
+    status_timeout = min(12.0, settings.http_timeout_seconds)
+    def _check_row(r: dict[str, Any]) -> NpmOfficialStatus:
+        eco_r = str(r.get("ecosystem") or "npm").lower()
+        if eco_r == "pypi":
+            return check_pypi_official_status(
+                r["name"], r["version"], registry_url=settings.pypi_registry_url, timeout=status_timeout
+            )
+        return check_npm_official_status(
+            r["name"], r["version"], registry_url=settings.npm_registry_url, timeout=status_timeout
+        )
+
+    statuses_by_idx: dict[int, NpmOfficialStatus] = {}
+    if scanned_rows:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(scanned_rows))) as pool:
+            futs = {pool.submit(_check_row, r): idx for idx, r in enumerate(scanned_rows)}
+            for fut in concurrent.futures.as_completed(futs):
+                idx = futs[fut]
+                try:
+                    statuses_by_idx[idx] = fut.result()
+                except Exception as exc:
+                    statuses_by_idx[idx] = NpmOfficialStatus(state="error", reason=str(exc))
 
     now_dt = datetime.now(UTC)
     verified_rows: list[PackageVerificationRow] = []
@@ -300,28 +345,14 @@ def run_ground_truth_verification(
     }
     revealed_ids: list[str] = []
 
-    for row in scanned_rows:
+    for idx, row in enumerate(scanned_rows):
         eco = str(row.get("ecosystem") or "npm").lower()
         name = row["name"]
         version = row["version"]
         fid = row.get("finding_id") or ""
         osv_hits = [a for a in osv_map.get((eco, name, version), []) if a.is_malware]
         osv_ids = [a.id for a in osv_hits]
-
-        if eco == "pypi":
-            npm_st = check_pypi_official_status(
-                name,
-                version,
-                registry_url=settings.pypi_registry_url,
-                timeout=min(12.0, settings.http_timeout_seconds),
-            )
-        else:
-            npm_st = check_npm_official_status(
-                name,
-                version,
-                registry_url=settings.npm_registry_url,
-                timeout=min(12.0, settings.http_timeout_seconds),
-            )
+        npm_st = statuses_by_idx.get(idx) or NpmOfficialStatus(state="error", reason="Lookup skipped")
 
         # Hard confirmation requires OSV MAL-* OR official npm `0.0.1-security` holding.
         # Plain author unpublishes / 404s stay `REMOVED_UNCONFIRMED` (never auto-revealed as malware).
@@ -332,17 +363,21 @@ def run_ground_truth_verification(
             "version_removed",
         }
 
-        official_times: list[str] = []
+        official_times: list[tuple[datetime, str]] = []
         for adv_id in osv_ids[:3]:
             if adv_id not in osv_time_cache:
                 osv_time_cache[adv_id] = fetch_osv_published_time(
                     adv_id, osv_api_url=settings.osv_api_url
                 )
-            if osv_time_cache[adv_id]:
-                official_times.append(str(osv_time_cache[adv_id]))
+            pub_raw = osv_time_cache[adv_id]
+            pub_dt = _parse_iso(pub_raw) if pub_raw else None
+            if pub_raw and pub_dt is not None:
+                official_times.append((pub_dt, str(pub_raw)))
         if confirmed and npm_st.takedown_at_utc:
-            official_times.append(npm_st.takedown_at_utc)
-        earliest_official = min(official_times) if official_times else None
+            tk_dt = _parse_iso(npm_st.takedown_at_utc)
+            if tk_dt is not None:
+                official_times.append((tk_dt, npm_st.takedown_at_utc))
+        earliest_official = min(official_times, key=lambda x: x[0])[1] if official_times else None
 
         scan_dt = _parse_iso(row.get("scanned_at"))
         age_hours = (

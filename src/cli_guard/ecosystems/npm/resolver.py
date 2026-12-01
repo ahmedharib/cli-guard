@@ -189,7 +189,9 @@ def parse_npm_spec(raw: str, *, is_exec_target: bool = False) -> PackageSpec:
             is_exec_target=is_exec_target,
             spec_kind="tarball_url",
         )
-    if cleaned.startswith(("git+", "git://", "github:", "gitlab:", "bitbucket:")):
+    if cleaned.startswith(("git+", "git://", "github:", "gitlab:", "bitbucket:")) or (
+        not cleaned.startswith("@") and "/" in cleaned and not cleaned.startswith(("file:", "link:", "./", "../", "/")) and not cleaned.endswith((".tgz", ".tar.gz"))
+    ):
         return PackageSpec(
             ecosystem="npm",
             name=cleaned,
@@ -198,7 +200,7 @@ def parse_npm_spec(raw: str, *, is_exec_target: bool = False) -> PackageSpec:
             is_exec_target=is_exec_target,
             spec_kind="git",
         )
-    if cleaned.startswith(("file:", "link:", "./", "../", "/")):
+    if cleaned.startswith(("file:", "link:", "./", "../", "/")) or cleaned.endswith((".tgz", ".tar.gz")) or cleaned == ".":
         return PackageSpec(
             ecosystem="npm",
             name=cleaned,
@@ -323,7 +325,11 @@ class NpmAdapter(EcosystemAdapter):
         """Detect phantom/private dependencies (unpublished on public npm) and external URLs/git deps."""
         phantom: list[str] = []
         external: list[str] = []
-        combined = {**metadata.dependencies, **metadata.optional_dependencies}
+        combined = {
+            **metadata.dependencies,
+            **metadata.optional_dependencies,
+            **metadata.peer_dependencies,
+        }
 
         pkg_scope = (
             metadata.name.split("/", 1)[0]
@@ -438,6 +444,10 @@ class NpmAdapter(EcosystemAdapter):
             resolved.append((spec, meta))
 
             if depth >= max_depth:
+                if meta.dependencies or meta.optional_dependencies or meta.peer_dependencies:
+                    warnings.append(
+                        f"Transitive npm dependency tree truncated at depth {max_depth} (`{meta.name}@{meta.version}`)."
+                    )
                 continue
 
             # Resolve dependencies + optionalDependencies + non-optional peerDependencies (npm v7+ parity)
@@ -474,5 +484,10 @@ class NpmAdapter(EcosystemAdapter):
                             direct=False,
                         )
                     queue.append((child_spec, depth + 1))
+
+        if queue:
+            warnings.append(
+                f"Transitive npm dependency check capped at {max_packages} packages ({len(queue)} remaining)."
+            )
 
         return resolved, warnings

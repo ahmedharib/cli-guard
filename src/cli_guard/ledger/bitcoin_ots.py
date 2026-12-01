@@ -83,6 +83,23 @@ def _fetch_bitcoin_block(height: int, timeout: float = 12.0) -> dict | None:
     return None
 
 
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    import threading
+    import time
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp_path.write_bytes(data)
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
+
+
 def inspect_ots_file(
     ots_path: Path,
     *,
@@ -95,7 +112,9 @@ def inspect_ots_file(
     digest_hex = detached.file_digest.hex()
 
     errors: list[str] = []
+    digest_mismatch = False
     if expected_digest_hex and digest_hex.lower() != expected_digest_hex.lower():
+        digest_mismatch = True
         errors.append(
             f"Digest mismatch: .ots commits to {digest_hex}, expected {expected_digest_hex}"
         )
@@ -130,7 +149,15 @@ def inspect_ots_file(
                         )
             anchors.append(info)
 
-    state = "confirmed" if anchors else ("pending" if pending else "empty")
+    merkle_failed = any(a.merkle_verified is False for a in anchors)
+    if digest_mismatch or merkle_failed:
+        state = "invalid"
+    elif anchors:
+        state = "confirmed"
+    elif pending:
+        state = "pending"
+    else:
+        state = "empty"
     return OTSStatus(
         ots_path=ots_path,
         file_digest_hex=digest_hex,
@@ -176,8 +203,7 @@ def stamp_digest_hex(
         )
 
     detached = DetachedTimestampFile(OpSHA256(), root_ts)
-    ots_path.parent.mkdir(parents=True, exist_ok=True)
-    ots_path.write_bytes(serialize_detached(detached))
+    atomic_write_bytes(ots_path, serialize_detached(detached))
 
     status = inspect_ots_file(ots_path, expected_digest_hex=digest_hex)
     status.errors.extend(errors)
@@ -188,7 +214,7 @@ def _upgrade_node(node: Timestamp, timeout: float = 12.0) -> tuple[bool, list[st
     changed = False
     errors: list[str] = []
 
-    has_btc = any(isinstance(a, BitcoinBlockHeaderAttestation) for a in node.attestations)
+    has_btc = any(isinstance(a, BitcoinBlockHeaderAttestation) for _, a in node.all_attestations())
     if not has_btc:
         for att in list(node.attestations):
             if isinstance(att, PendingAttestation):
@@ -197,6 +223,8 @@ def _upgrade_node(node: Timestamp, timeout: float = 12.0) -> tuple[bool, list[st
                     upgraded = cal.get_timestamp(node.msg, timeout=timeout)
                     node.merge(upgraded)
                     changed = True
+                    if any(isinstance(a, BitcoinBlockHeaderAttestation) for _, a in node.all_attestations()):
+                        break
                 except CommitmentNotFoundError:
                     pass
                 except Exception as exc:
@@ -221,7 +249,7 @@ def upgrade_ots_file(
     detached = deserialize_detached(ots_path.read_bytes())
     changed, errs = _upgrade_node(detached.timestamp, timeout=timeout)
     if changed:
-        ots_path.write_bytes(serialize_detached(detached))
+        atomic_write_bytes(ots_path, serialize_detached(detached))
 
     status = inspect_ots_file(
         ots_path,

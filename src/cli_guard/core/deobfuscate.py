@@ -13,6 +13,7 @@ INVISIBLE_RANGES: tuple[tuple[int, int, str], ...] = (
     (0x202A, 0x202E, "bidi-override-trojan-source"),
     (0x2060, 0x206F, "invisible-format-char"),
     (0xFE00, 0xFE0F, "variation-selector-bmp"),
+    (0xE0000, 0xE007F, "unicode-tag-char"),
     (0xE0100, 0xE01EF, "variation-selector-supplement"),
 )
 
@@ -24,10 +25,10 @@ _FROM_CHAR_CODE_RE = re.compile(
     r"""String\.fromCharCode\(\s*([0-9xXa-fA-F,\s]{3,500})\s*\)"""
 )
 _BASE64_CALL_RE = re.compile(
-    r"""(?:Buffer\.from\(\s*['"]([A-Za-z0-9+/=]{12,4096})['"]\s*,\s*['"]base64['"]\s*\)|atob\(\s*['"]([A-Za-z0-9+/=]{12,4096})['"]\s*\))"""
+    r"""(?:Buffer\.from\(\s*['"]([A-Za-z0-9+/=]{12,4096})['"]\s*,\s*['"]base64['"]\s*\)|atob\(\s*['"]([A-Za-z0-9+/=]{12,4096})['"]\s*\)|(?:base64\.)?b64decode\(\s*b?['"]([A-Za-z0-9+/=]{12,4096})['"]\s*\))"""
 )
 _HEX_CALL_RE = re.compile(
-    r"""Buffer\.from\(\s*['"]([0-9a-fA-F]{12,4096})['"]\s*,\s*['"]hex['"]\s*\)"""
+    r"""(?:Buffer\.from\(\s*['"]([0-9a-fA-F]{12,4096})['"]\s*,\s*['"]hex['"]\s*\)|bytes\.fromhex\(\s*['"]([0-9a-fA-F\s]{12,4096})['"]\s*\))"""
 )
 _HEX_ESCAPE_RE = re.compile(r"""(?:\\x([0-9a-fA-F]{2}))""")
 _UNI_ESCAPE_RE = re.compile(r"""(?:\\u([0-9a-fA-F]{4})|\\u\{([0-9a-fA-F]{1,6})\})""")
@@ -74,10 +75,14 @@ def _classify_invisible_char(cp: int) -> tuple[str, bool] | None:
         return ("bidi-override-trojan-source", False)
     if 0x2061 <= cp <= 0x206F:
         return ("invisible-format-char", False)
+    if 0xE0000 <= cp <= 0xE007F:
+        return ("unicode-tag-char", False)
     if 0xE0100 <= cp <= 0xE01EF:
         return ("variation-selector-supplement", False)
     if 0xFE00 <= cp <= 0xFE0D:
         return ("variation-selector-bmp", False)
+    if cp in {0x115F, 0x1160, 0x3164}:
+        return ("hangul-filler-invisible", True)
     # Standard emoji/text presentation selectors (U+FE0E/U+FE0F), word joiner (U+2060), and
     # natural-language joiners/marks (ZWSP/ZWNJ/ZWJ/LRM/RLM) are normal in emojis, mentions,
     # Persian, Khmer, Arabic, and UI layout tricks when isolated; flag when packed in runs.
@@ -120,10 +125,13 @@ def detect_invisible_unicode(text: str) -> list[InvisibleUnicodeHit]:
         line_has_high_risk = any(
             not benign_if_isolated for run in runs for _, benign_if_isolated in run
         )
+        non_emoji_on_line = sum(
+            1 for run in runs for label, _ in run if label != "variation-selector-bmp"
+        )
         cats: set[str] = set()
         count = 0
         for run in runs:
-            if len(run) >= 2 or line_has_high_risk or any(not b for _, b in run):
+            if len(run) >= 2 or non_emoji_on_line >= 6 or line_has_high_risk or any(not b for _, b in run):
                 count += len(run)
                 for label, _ in run:
                     cats.add(label)
@@ -206,9 +214,9 @@ def static_deobfuscate(snippet: str, max_artifacts: int = 25) -> list[DecodedArt
         if valid and chars:
             _add("fromCharCode", match.group(0), "".join(chars))
 
-    # 3. Buffer.from(..., 'base64') / atob(...)
+    # 3. Buffer.from(..., 'base64') / atob(...) / base64.b64decode(...)
     for match in _BASE64_CALL_RE.finditer(snippet):
-        b64_str = match.group(1) or match.group(2)
+        b64_str = match.group(1) or match.group(2) or match.group(3)
         if not b64_str:
             continue
         try:
@@ -220,9 +228,9 @@ def static_deobfuscate(snippet: str, max_artifacts: int = 25) -> list[DecodedArt
         except Exception:
             continue
 
-    # 4. Buffer.from(..., 'hex')
+    # 4. Buffer.from(..., 'hex') / bytes.fromhex(...)
     for match in _HEX_CALL_RE.finditer(snippet):
-        hex_str = match.group(1)
+        hex_str = (match.group(1) or match.group(2) or "").replace(" ", "")
         try:
             raw_bytes = bytes.fromhex(hex_str)
             decoded = _is_printable_text(raw_bytes)

@@ -15,7 +15,21 @@ _HOMOGLYPH_TABLE = str.maketrans(
     }
 )
 
-_COMMON_SUFFIXES = ("-js", ".js", "js", "-node", "-cli", "-core", "-utils", "-sdk")
+_COMMON_SUFFIXES = (
+    "-js",
+    ".js",
+    "js",
+    "-node",
+    "-cli",
+    "-core",
+    "-utils",
+    "-sdk",
+    "-py",
+    "-python",
+    "2",
+    "3",
+)
+_COMMON_PREFIXES = ("py-", "python-", "node-")
 
 # Generic subpackage names commonly shared across legitimate `@org/<name>` monorepos
 _GENERIC_SCOPED_BASENAMES: frozenset[str] = frozenset(
@@ -149,7 +163,7 @@ def find_typosquat_targets(
 
     is_scoped = raw.startswith("@") and "/" in raw
     bare = raw.split("/", 1)[1] if is_scoped else raw
-    if len(bare) < 4:
+    if len(bare) < 3:
         return []
 
     norm = _normalize(raw)
@@ -158,13 +172,13 @@ def find_typosquat_targets(
     for target in pop_set:
         t_scoped = target.startswith("@") and "/" in target
         t_bare = target.split("/", 1)[1] if t_scoped else target
-        if len(t_bare) < 4:
+        if len(t_bare) < 3:
             continue
 
         # Scoped popular targets (e.g. @angular/core, @apollo/client): only compare full scoped names
         # so unrelated orgs (@myorg/client, @myorg/core) don't false-flag.
         if t_scoped:
-            if not is_scoped:
+            if not is_scoped or len(bare) < 4:
                 continue
             dist = damerau_levenshtein(raw, target)
             if 1 <= dist <= 2:
@@ -180,18 +194,18 @@ def find_typosquat_targets(
                 matches.append((0, target))
             continue
 
-        # Exact match after stripping separators or homoglyphs (e.g., 1odash, react_dom)
+        # Exact match after stripping separators or homoglyphs (e.g., 1odash, react_dom, p1p)
         t_norm = _normalize(target)
         if norm == t_norm:
             matches.append((1, target))
             continue
 
-        # Suffix stuffing (e.g., chalk-js, lodash-utils)
-        for suffix in _COMMON_SUFFIXES:
-            if bare == f"{t_bare}{suffix}":
-                matches.append((1, target))
-                break
-        else:
+        # Prefix / suffix stuffing (e.g., chalk-js, lodash-utils, python-requests, py-jwt)
+        if any(bare == f"{t_bare}{suffix}" for suffix in _COMMON_SUFFIXES) or any(
+            bare == f"{prefix}{t_bare}" for prefix in _COMMON_PREFIXES
+        ):
+            matches.append((1, target))
+        elif len(bare) >= 4 and len(t_bare) >= 4:
             max_dist = 1 if len(t_bare) <= 6 else 2
             dist = damerau_levenshtein(bare, t_bare)
             if 1 <= dist <= max_dist:

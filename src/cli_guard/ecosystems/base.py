@@ -7,11 +7,41 @@ from dataclasses import dataclass, field
 
 from cli_guard.core.deobfuscate import split_lines_lf
 from cli_guard.models import (
+    CapabilityKind,
     CapabilitySummary,
     PackageMetadata,
     PackageSpec,
+    Severity,
     VersionDiff,
 )
+from cli_guard.models import CapabilityFinding
+
+
+def strip_rel_prefix(path: str) -> str:
+    """Strip leading `./` and `/` segments without eating legitimate dotfiles like `.evil.js`."""
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def append_archive_anomalies(
+    findings: list[CapabilityFinding], archive: InMemoryArchive
+) -> None:
+    """Surface unpacking anomalies (embedded NUL bytes, oversized/colliding files, sdist-wheel drift)."""
+    for rel_path, reason in sorted(archive.anomalous_files.items()):
+        findings.append(
+            CapabilityFinding(
+                kind=CapabilityKind.OBFUSCATION,
+                severity=Severity.HIGH,
+                file=rel_path,
+                line=1,
+                end_line=1,
+                symbol="archive_anomaly",
+                snippet=reason[:200],
+                detail=reason,
+            )
+        )
 
 
 @dataclass(slots=True)
@@ -21,10 +51,14 @@ class InMemoryArchive:
     text_files: dict[str, str] = field(default_factory=dict)
     binary_files: list[str] = field(default_factory=list)
     file_sizes: dict[str, int] = field(default_factory=dict)
+    anomalous_files: dict[str, str] = field(default_factory=dict)
 
     @property
     def line_counts(self) -> dict[str, int]:
-        return {path: len(split_lines_lf(text)) for path, text in self.text_files.items()}
+        counts = {path: len(split_lines_lf(text)) for path, text in self.text_files.items()}
+        for bpath in self.binary_files:
+            counts.setdefault(bpath, 1)
+        return counts
 
 
 class EcosystemAdapter(ABC):

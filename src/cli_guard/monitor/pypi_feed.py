@@ -92,23 +92,44 @@ class PyPIRssClient:
         self.updates_url = updates_url
         self.packages_url = packages_url
         self.timeout = timeout
+        self.last_errors: list[str] = []
 
     def fetch_recent_releases(self, *, limit: int = 50) -> list[tuple[str, str]]:
-        combined: list[tuple[str, str]] = []
-        seen: set[tuple[str, str]] = set()
+        self.last_errors = []
+        per_feed: list[list[tuple[str, str]]] = []
         with httpx.Client(timeout=self.timeout, follow_redirects=True) as client:
-            for url in (self.updates_url, self.packages_url):
+            for url in (self.packages_url, self.updates_url):
+                feed_pairs: list[tuple[str, str]] = []
                 try:
                     resp = client.get(url)
                     if resp.status_code != 200:
-                        continue
-                    for pair in parse_pypi_rss_xml(resp.text):
-                        if pair not in seen:
-                            seen.add(pair)
-                            combined.append(pair)
-                except httpx.HTTPError:
+                        self.last_errors.append(f"RSS {url} returned HTTP {resp.status_code}")
+                    else:
+                        feed_pairs = parse_pypi_rss_xml(resp.text)
+                except httpx.HTTPError as exc:
+                    self.last_errors.append(f"RSS {url} error: {exc}")
+                per_feed.append(feed_pairs)
+
+        # Interleave packages.xml (brand-new packages) and updates.xml so neither truncates the other,
+        # and drop `(name, "")` when `(name, non_empty_ver)` is already in the same batch.
+        pkg_list, upd_list = per_feed[0], per_feed[1]
+        versioned_names = {n for n, v in upd_list + pkg_list if v}
+        combined: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        max_len = max(len(pkg_list), len(upd_list))
+        for idx in range(max_len):
+            for lst in (pkg_list, upd_list):
+                if idx >= len(lst):
                     continue
-        return combined[: max(1, limit)]
+                pair = lst[idx]
+                if not pair[1] and pair[0] in versioned_names:
+                    continue
+                if pair not in seen:
+                    seen.add(pair)
+                    combined.append(pair)
+                if len(combined) >= max(1, limit):
+                    return combined
+        return combined
 
 
 class LivePyPIMonitor:
@@ -152,6 +173,8 @@ class LivePyPIMonitor:
         self._last_ots_upgrade_ts: float = 0.0
         self._daily_cap_warned_day: str = ""
         self._state_lock = threading.Lock()
+        self._inflight: set[tuple[str, str]] = set()
+        self._empty_ver_resolved: dict[str, tuple[str, float]] = {}
 
         self.cache = VerdictCache(settings.cache_db_path)
         self.advisories = AdvisoryClient(
@@ -262,8 +285,48 @@ class LivePyPIMonitor:
         enable_llm: bool,
         on_event: Callable[[str], None] | None,
     ) -> FinalReport | None:
-        if ver and self.cache.has_scanned("pypi", pkg_name, ver):
+        pkg_name = normalize_pypi_name(pkg_name)
+        if not pkg_name:
             return None
+
+        # Check short-lived resolution cache for empty-version `packages.xml` entries
+        effective_ver = ver
+        if not effective_ver:
+            with self._state_lock:
+                cached_res = self._empty_ver_resolved.get(pkg_name)
+                if cached_res and (time.monotonic() - cached_res[1]) < 300.0:
+                    effective_ver = cached_res[0]
+
+        if effective_ver and self.cache.has_scanned("pypi", pkg_name, effective_ver):
+            return None
+
+        inflight_key = (pkg_name, effective_ver)
+        with self._state_lock:
+            if inflight_key in self._inflight:
+                return None
+            self._inflight.add(inflight_key)
+
+        try:
+            return self._process_release_inner(
+                pkg_name,
+                ver,
+                stats,
+                enable_llm=enable_llm,
+                on_event=on_event,
+            )
+        finally:
+            with self._state_lock:
+                self._inflight.discard(inflight_key)
+
+    def _process_release_inner(
+        self,
+        pkg_name: str,
+        ver: str,
+        stats: MonitorStats,
+        *,
+        enable_llm: bool,
+        on_event: Callable[[str], None] | None,
+    ) -> FinalReport | None:
 
         worker_registry = PyPIRegistryClient(
             registry_url=self.settings.pypi_registry_url,
@@ -313,7 +376,7 @@ class LivePyPIMonitor:
             if self.cache.has_scanned("pypi", report.name, report.version):
                 return None
 
-            if report.verdict == VerdictLabel.SUSPICIOUS and _is_routine_benign_bump(report):
+            if report.verdict == VerdictLabel.SUSPICIOUS and _is_routine_benign_bump(report, cache=self.cache):
                 prev_ver = (
                     report.static_report.version_diff.previous_version
                     if report.static_report and report.static_report.version_diff
@@ -329,6 +392,8 @@ class LivePyPIMonitor:
             needs_llm = (
                 enable_llm
                 and self.llm_provider is not None
+                and not report.from_cache
+                and report.llm_verdict is None
                 and report.verdict != VerdictLabel.BENIGN
                 and not (report.static_report and report.static_report.deterministic_block)
                 and report.risk_score >= self.min_llm_risk
@@ -348,6 +413,11 @@ class LivePyPIMonitor:
                     if allowed_daily:
                         with self._state_lock:
                             stats.llm_escalations += 1
+                        pre_static = (
+                            (report.static_report, static_pipe.last_archive)
+                            if report.static_report is not None and static_pipe.last_archive is not None
+                            else None
+                        )
                         report = llm_pipe.evaluate(
                             spec,
                             use_cache=False,
@@ -356,6 +426,7 @@ class LivePyPIMonitor:
                             enable_diff=True,
                             enable_llm=True,
                             triage_only=self.triage_only,
+                            precomputed_static=pre_static,
                             scan_source="monitor",
                         )
                     else:
@@ -372,7 +443,25 @@ class LivePyPIMonitor:
             elif not report.from_cache:
                 self.cache.put(report)
 
+            if not ver and report.version:
+                with self._state_lock:
+                    self._empty_ver_resolved[pkg_name] = (report.version, time.monotonic())
+
+            # Atomic double-check inside lock so concurrent RSS entries don't record twice
+            with self._state_lock:
+                if self.cache.has_scanned("pypi", report.name, report.version):
+                    return None
+
             finding_id = ""
+            saved: dict[str, Any] | None = None
+            if report.verdict in {VerdictLabel.MALICIOUS, VerdictLabel.SUSPICIOUS}:
+                saved = self.ledger.record_finding(
+                    report,
+                    scan_source="monitor",
+                    stamp_bitcoin=self.stamp_bitcoin,
+                )
+                finding_id = saved["finding_id"]
+
             with self._state_lock:
                 stats.new_versions_scanned += 1
                 if report.verdict == VerdictLabel.MALICIOUS:
@@ -382,13 +471,17 @@ class LivePyPIMonitor:
                 else:
                     stats.benign_count += 1
 
-                if report.verdict in {VerdictLabel.MALICIOUS, VerdictLabel.SUSPICIOUS}:
-                    saved = self.ledger.record_finding(
-                        report,
-                        scan_source="monitor",
-                        stamp_bitcoin=self.stamp_bitcoin,
+                if saved is not None:
+                    stats.findings_recorded.append(
+                        {
+                            "finding_id": finding_id,
+                            "package": f"{report.name}=={report.version}",
+                            "verdict": report.verdict.value,
+                            "risk_score": report.risk_score,
+                            "commitment_sha256": saved["commitment_sha256"],
+                            "ots_status": saved["ots_status"],
+                        }
                     )
-                    finding_id = saved["finding_id"]
                     cap_note = (
                         ", static-only: daily LLM cap"
                         if daily_capped
@@ -399,10 +492,15 @@ class LivePyPIMonitor:
                         f"FLAGGED {report.verdict.value.upper()} [pypi] "
                         f"{report.name}=={report.version} (risk={report.risk_score}{cap_note}) -> "
                         f"commit={saved['commitment_sha256'][:12]}... ots={saved['ots_status']}",
+                        extra={
+                            "finding_id": finding_id,
+                            "package": f"{report.name}=={report.version}",
+                            "verdict": report.verdict.value,
+                            "risk_score": report.risk_score,
+                            "ots_status": saved["ots_status"],
+                        },
                         on_event=on_event,
                     )
-                    self._maybe_push_ledger(stats, on_event=on_event)
-                    self._maybe_submit_openssf_pr(finding_id, report, stats, on_event=on_event)
 
                 self.cache.record_scan(
                     ecosystem="pypi",
@@ -422,24 +520,30 @@ class LivePyPIMonitor:
                     summary=report.summary,
                     finding_id=finding_id,
                 )
+            if saved is not None:
+                self._maybe_submit_openssf_pr(finding_id, report, stats, on_event=on_event)
             return report
         except RegistryError as exc:
             with self._state_lock:
-                stats.skipped_count += 1
-                if ver:
-                    self.cache.record_scan(
-                        ecosystem="pypi",
-                        name=pkg_name,
-                        version=ver,
-                        integrity="",
-                        published_at="",
-                        scanned_at=datetime.now(UTC).isoformat(),
-                        scan_source="monitor",
-                        verdict="skipped",
-                        risk_score=0,
-                        layers_run=[],
-                        summary=str(exc)[:300],
-                    )
+                if getattr(exc, "permanent", False):
+                    stats.skipped_count += 1
+                    if ver:
+                        self.cache.record_scan(
+                            ecosystem="pypi",
+                            name=pkg_name,
+                            version=ver,
+                            integrity="",
+                            published_at="",
+                            scanned_at=datetime.now(UTC).isoformat(),
+                            scan_source="monitor",
+                            verdict="skipped",
+                            risk_score=0,
+                            layers_run=[],
+                            summary=str(exc)[:300],
+                        )
+                else:
+                    stats.errors += 1
+                    self._log_event("error", f"Transient PyPI error for {pkg_name}=={ver}: {exc}", on_event=on_event)
             return None
         except Exception as exc:
             with self._state_lock:
@@ -457,10 +561,15 @@ class LivePyPIMonitor:
     ) -> list[FinalReport]:
         """Poll PyPI RSS feeds and scan newly published versions concurrently."""
         releases = self.rss_client.fetch_recent_releases(limit=batch_limit)
+        for rss_err in getattr(self.rss_client, "last_errors", []):
+            with self._state_lock:
+                stats.errors += 1
+                self._log_event("error", rss_err, on_event=on_event)
         stats.batches_polled += 1
         stats.changes_seen += len(releases)
         stats.last_seq = datetime.now(UTC).strftime("rss-%Y%m%dT%H%M%SZ")
 
+        before_findings = len(stats.findings_recorded)
         reports: list[FinalReport] = []
         if releases:
             worker_count = min(self.workers, len(releases))
@@ -492,6 +601,9 @@ class LivePyPIMonitor:
                                 stats.errors += 1
                                 self._log_event("error", f"PyPI monitor worker error: {exc}", on_event=on_event)
 
+        if len(stats.findings_recorded) > before_findings:
+            self._maybe_push_ledger(stats, on_event=on_event)
+
         if self.auto_upgrade_ots:
             now = time.monotonic()
             if self._last_ots_upgrade_ts == 0 or (now - self._last_ots_upgrade_ts) >= self.ots_upgrade_interval:
@@ -502,7 +614,8 @@ class LivePyPIMonitor:
                     if confirmed:
                         stats.ots_upgraded_count = len(confirmed)
                         self._maybe_push_ledger(stats, on_event=on_event)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    stats.errors += 1
+                    self._log_event("error", f"OTS upgrade failed: {exc}", on_event=on_event)
 
         return reports

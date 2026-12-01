@@ -40,17 +40,25 @@ _PINNED_EQ_RE = re.compile(r"^==\s*([^,\s;]+)$")
 def _check_pypi_url(url: str) -> str | None:
     if not url:
         return None
-    if url.startswith(("git+", "hg+", "svn+", "bzr+", "git://", "file:")):
+    if url.startswith(("git+", "hg+", "svn+", "bzr+", "git://", "ssh://", "file:")):
         return f"Non-PyPI resolved origin in lockfile: {url}"
-    if url.startswith(("http://", "https://")):
+    if url.startswith("http://"):
+        return f"Insecure unencrypted HTTP PyPI URL in lockfile: {url}"
+    if url.startswith("https://"):
         host = (urlparse(url).hostname or "").lower()
         if host and host not in STANDARD_PYPI_HOSTS:
             return f"Non-standard PyPI host in lockfile: {host} ({url})"
     return None
 
 
-def parse_requirements_txt(path: Path) -> list[LockedPackage]:
-    """Parse pip `requirements.txt` (including line continuations, hashes, and custom index URLs)."""
+def parse_requirements_txt(path: Path, *, _visited: set[Path] | None = None) -> list[LockedPackage]:
+    """Parse pip `requirements.txt` (including nested `-r`, `-e`, hashes, and custom index URLs)."""
+    resolved_self = path.resolve()
+    visited = _visited if _visited is not None else set()
+    if resolved_self in visited or not path.is_file():
+        return []
+    visited.add(resolved_self)
+
     raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     # Join backslash-continued lines
     merged: list[str] = []
@@ -78,6 +86,23 @@ def parse_requirements_txt(path: Path) -> list[LockedPackage]:
         if not line:
             continue
 
+        # Follow nested `-r` / `--requirement` files safely
+        if line.startswith(("-r ", "--requirement ", "--requirement=")):
+            req_target = (
+                line.split("=", 1)[1].strip()
+                if line.startswith("--requirement=")
+                else line.split(None, 1)[1].strip()
+            )
+            nested_path = Path(req_target)
+            if not nested_path.is_absolute():
+                nested_path = path.parent / nested_path
+            for sub_pkg in parse_requirements_txt(nested_path, _visited=visited):
+                key = (sub_pkg.name, sub_pkg.version)
+                if key not in seen:
+                    seen.add(key)
+                    results.append(sub_pkg)
+            continue
+
         # Check index directives (`--index-url`, `--extra-index-url`, `-i`, `--find-links`)
         if line.startswith(("-i ", "--index-url", "--extra-index-url", "-f ", "--find-links")):
             parts = re.split(r"[\s=]+", line, maxsplit=1)
@@ -86,26 +111,28 @@ def parse_requirements_txt(path: Path) -> list[LockedPackage]:
                 if url_warn:
                     file_level_warnings.append(f"Directive `{parts[0]}`: {url_warn}")
             continue
-        if line.startswith(("-r ", "--requirement", "-c ", "--constraint", "--hash", "--")):
+        if line.startswith(("-c ", "--constraint", "--hash", "--")):
             continue
 
         # Strip inline `--hash=...` tokens before parsing PEP 508 requirement
         hashes = re.findall(r"--hash=([^\s]+)", line)
         req_text = re.sub(r"\s+--hash=[^\s]+", "", line).strip()
+        is_editable = False
         if req_text.startswith(("-e ", "--editable ")):
+            is_editable = True
             req_text = req_text.split(None, 1)[1].strip()
         if not req_text:
             continue
 
-        if req_text.startswith(("http://", "https://", "git+", "hg+", "svn+", "file:")):
-            warn = _check_pypi_url(req_text)
+        if req_text.startswith(("http://", "https://", "git+", "hg+", "svn+", "ssh://", "file:", "./", "../", "/")) or is_editable:
+            warn = _check_pypi_url(req_text) or f"Non-PyPI path/editable entry in {path.name}: {req_text}"
             results.append(
                 LockedPackage(
                     name=req_text,
                     version="*",
                     resolved_url=req_text,
                     source_file=path.name,
-                    warnings=[w for w in [warn, *file_level_warnings] if w],
+                    warnings=[warn],
                 )
             )
             continue
@@ -124,7 +151,7 @@ def parse_requirements_txt(path: Path) -> list[LockedPackage]:
             continue
         seen.add(key)
 
-        warnings = list(file_level_warnings)
+        warnings: list[str] = []
         resolved = str(req.url or "")
         url_warn = _check_pypi_url(resolved)
         if url_warn:
@@ -140,6 +167,23 @@ def parse_requirements_txt(path: Path) -> list[LockedPackage]:
                 warnings=warnings,
             )
         )
+
+    # Apply file-level directives (e.g. `--extra-index-url` placed at bottom) to ALL rows
+    if file_level_warnings:
+        if results:
+            for pkg in results:
+                for fw in file_level_warnings:
+                    if fw not in pkg.warnings:
+                        pkg.warnings.append(fw)
+        else:
+            results.append(
+                LockedPackage(
+                    name=path.name,
+                    version="*",
+                    source_file=path.name,
+                    warnings=file_level_warnings,
+                )
+            )
 
     return results
 
@@ -165,12 +209,18 @@ def parse_uv_lock(path: Path) -> list[LockedPackage]:
         warnings: list[str] = []
         resolved = ""
         if isinstance(source, dict):
-            for k in ("registry", "git", "url", "path"):
+            for k in ("registry", "git", "url", "path", "directory"):
                 if source.get(k):
                     resolved = str(source[k])
-                    w = _check_pypi_url(resolved)
-                    if w:
-                        warnings.append(w)
+                    if k in {"git", "url", "path", "directory"}:
+                        warnings.append(
+                            _check_pypi_url(resolved)
+                            or f"Non-PyPI uv.lock source ({k}): {resolved}"
+                        )
+                    else:
+                        w = _check_pypi_url(resolved)
+                        if w:
+                            warnings.append(w)
                     break
 
         sdist = pkg.get("sdist") or {}
@@ -242,6 +292,12 @@ def parse_pipfile_lock(path: Path) -> list[LockedPackage]:
     doc = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     results: list[LockedPackage] = []
     seen: set[tuple[str, str]] = set()
+    meta_warnings: list[str] = []
+    for src in (doc.get("_meta") or {}).get("sources") or []:
+        if isinstance(src, dict) and src.get("url"):
+            w = _check_pypi_url(str(src["url"]))
+            if w:
+                meta_warnings.append(w)
 
     for section in ("default", "develop"):
         mapping = doc.get(section)
@@ -259,7 +315,7 @@ def parse_pipfile_lock(path: Path) -> list[LockedPackage]:
                 continue
             seen.add((name, version))
 
-            warnings: list[str] = []
+            warnings = list(meta_warnings)
             resolved = str(entry.get("git") or entry.get("file") or entry.get("path") or "")
             if resolved:
                 warnings.append(f"Non-PyPI Pipfile.lock origin: {resolved}")
@@ -337,7 +393,14 @@ def parse_pypi_lockfile(path: Path) -> list[LockedPackage]:
 def discover_and_parse_pypi_lockfiles(target: Path) -> tuple[list[Path], list[LockedPackage]]:
     """Discover Python lockfiles/requirements under a file or directory and parse them."""
     if target.is_file():
-        return [target], parse_pypi_lockfile(target)
+        name = target.name
+        if (
+            name in PYPI_LOCKFILE_NAMES
+            or name.startswith(("requirements", "pylock."))
+            or (name.endswith((".txt", ".pip")) and "req" in name.lower())
+        ):
+            return [target], parse_pypi_lockfile(target)
+        return [], []
 
     found: list[Path] = []
     for fname in PYPI_LOCKFILE_NAMES:

@@ -14,27 +14,39 @@ ALL_SHIM_TARGETS: tuple[str, ...] = SHIM_TARGETS + PYPI_SHIM_TARGETS
 
 
 def _normalize_dir(path: Path | str) -> str:
-    return os.path.normcase(os.path.normpath(str(Path(path).resolve())))
+    raw = str(path).strip().strip('"').strip("'")
+    if not raw:
+        return ""
+    try:
+        resolved = Path(raw).resolve()
+    except OSError:
+        resolved = Path(raw)
+    return os.path.normcase(os.path.normpath(str(resolved)))
 
 
 def find_real_executable(manager: str, shims_dir: Path) -> str | None:
     """Locate the real package-manager executable on PATH while excluding `shims_dir` (no recursion)."""
     shim_norm = _normalize_dir(shims_dir)
     raw_path = os.environ.get("PATH", "")
-    filtered_dirs = [
-        entry
-        for entry in raw_path.split(os.pathsep)
-        if entry and _normalize_dir(entry) != shim_norm
-    ]
-    cleaned_path = os.pathsep.join(filtered_dirs)
+    filtered_dirs: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        cleaned_entry = entry.strip().strip('"').strip("'")
+        if cleaned_entry and _normalize_dir(cleaned_entry) != shim_norm:
+            filtered_dirs.append(cleaned_entry)
 
     if os.name == "nt":
-        # Prefer .cmd / .exe over .ps1 on Windows so PowerShell Restricted ExecutionPolicy never breaks
-        for candidate in (f"{manager}.cmd", f"{manager}.exe", manager):
-            found = shutil.which(candidate, path=cleaned_path)
-            if found and not found.lower().endswith(".ps1"):
-                return found
-    return shutil.which(manager, path=cleaned_path)
+        # Search directory-by-directory in PATH order so a venv `.exe` beats a later global `.cmd`
+        for dir_entry in filtered_dirs:
+            for candidate in (f"{manager}.exe", f"{manager}.cmd", manager):
+                found = shutil.which(candidate, path=dir_entry)
+                if found and not found.lower().endswith(".ps1") and _normalize_dir(Path(found).parent) != shim_norm:
+                    return found
+        return None
+    cleaned_path = os.pathsep.join(filtered_dirs)
+    found = shutil.which(manager, path=cleaned_path)
+    if found and _normalize_dir(Path(found).parent) != shim_norm:
+        return found
+    return None
 
 
 def render_windows_cmd_shim(manager: str, python_exe: Path) -> str:

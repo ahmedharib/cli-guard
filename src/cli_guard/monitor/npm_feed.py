@@ -17,6 +17,7 @@ from cli_guard.config import Settings
 from cli_guard.core.advisories import AdvisoryClient
 from cli_guard.core.cache import VerdictCache
 from cli_guard.core.pipeline import SecurityPipeline
+from cli_guard.ecosystems.base import strip_rel_prefix
 from cli_guard.ecosystems.npm.registry import NpmRegistryClient, RegistryError
 from cli_guard.ecosystems.npm.resolver import NpmAdapter
 from cli_guard.ledger.github_sync import push_ledger_to_github, submit_openssf_pr
@@ -51,25 +52,36 @@ _NON_EXEC_FILE_SUFFIXES: tuple[str, ...] = (
 )
 
 
+_NON_EXEC_DOC_EXTS = ("", ".md", ".markdown", ".txt", ".rst", ".adoc")
+
+
 def _is_non_exec_path(path: str) -> bool:
-    low = path.lower().lstrip("./")
+    low = strip_rel_prefix(path).lower()
     base = low.rsplit("/", 1)[-1]
-    if low == "package.json" or base.startswith(("license", "notice", "changelog", "readme")):
+    if low == "package.json":
         return True
+    if base.startswith(("license", "notice", "changelog", "readme")):
+        ext = f".{base.rsplit('.', 1)[1]}" if "." in base else ""
+        return ext in _NON_EXEC_DOC_EXTS
     return low.endswith(_NON_EXEC_FILE_SUFFIXES)
 
 
-def _is_routine_benign_bump(report: FinalReport) -> bool:
-    """True when version diff shows a routine bump with zero new risky signals (safe to skip LLM)."""
+def _is_routine_benign_bump(report: FinalReport, *, cache: VerdictCache | None = None) -> bool:
+    """True when version diff shows a routine non-code bump with zero risky signals (safe to skip LLM)."""
     sr = report.static_report
     if sr is None or sr.version_diff is None:
         return False
     vd = sr.version_diff
     if (
         sr.deterministic_block
+        or sr.deterministic_floor_suspicious
+        or sr.risk_score >= 60
         or sr.advisories
         or sr.typosquat_targets
         or sr.phantom_dependencies
+        or sr.external_dependencies
+        or sr.capabilities.has_invisible_unicode
+        or sr.capabilities.has_prompt_injection_pattern
         or vd.added_scripts
         or vd.modified_scripts
         or vd.new_capabilities
@@ -78,16 +90,13 @@ def _is_routine_benign_bump(report: FinalReport) -> bool:
     ):
         return False
     changed = vd.added_files + vd.modified_files
-    if all(_is_non_exec_path(p) for p in changed):
-        return True
-    if (
-        sr.metadata.has_provenance
-        and sr.metadata.previous_has_provenance
-        and not sr.capabilities.has_invisible_unicode
-        and not sr.capabilities.has_prompt_injection_pattern
-    ):
-        return True
-    return False
+    if not changed:
+        return False
+    if cache is not None and vd.previous_version:
+        prev_verdict = cache.get_scanned_verdict(sr.metadata.ecosystem, sr.metadata.name, vd.previous_version)
+        if prev_verdict in {"malicious", "suspicious"}:
+            return False
+    return all(_is_non_exec_path(p) for p in changed)
 
 
 def _parse_npm_time(raw: str | None) -> datetime | None:
@@ -155,7 +164,10 @@ class NpmReplicationClient:
         with httpx.Client(timeout=self.timeout, follow_redirects=True) as client:
             resp = client.get(f"{self.base_url}/")
             resp.raise_for_status()
-            data = resp.json()
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise RuntimeError(f"Non-JSON response from {self.base_url}/") from exc
             seq = data.get("update_seq")
             if seq is None:
                 raise RuntimeError(f"Missing `update_seq` in {self.base_url}/ response: {data}")
@@ -167,7 +179,10 @@ class NpmReplicationClient:
         with httpx.Client(timeout=self.timeout, follow_redirects=True) as client:
             resp = client.get(f"{self.base_url}/registry/_changes", params=params)
             resp.raise_for_status()
-            data = resp.json()
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise RuntimeError(f"Non-JSON response from {self.base_url}/registry/_changes") from exc
 
         last_seq = str(data.get("last_seq") or since)
         results = data.get("results") or []
@@ -191,7 +206,7 @@ def pick_new_versions_to_scan(
     packument: dict[str, Any],
     *,
     fresh_window_hours: float = 2.0,
-    max_per_pkg: int = 2,
+    max_per_pkg: int = 5,
 ) -> list[str]:
     """Identify newly published versions from a packument's `time` map, skipping security placeholders."""
     versions_map = packument.get("versions") or {}
@@ -513,8 +528,6 @@ class LiveNpmMonitor:
             new_versions = pick_new_versions_to_scan(
                 packument, fresh_window_hours=self.fresh_window_hours
             )
-        except RegistryError:
-            return []
         except Exception as exc:
             with self._state_lock:
                 stats.errors += 1
@@ -539,7 +552,7 @@ class LiveNpmMonitor:
 
                 if (
                     report.verdict == VerdictLabel.SUSPICIOUS
-                    and _is_routine_benign_bump(report)
+                    and _is_routine_benign_bump(report, cache=self.cache)
                 ):
                     prev_ver = (
                         report.static_report.version_diff.previous_version
@@ -559,6 +572,8 @@ class LiveNpmMonitor:
                 needs_llm = (
                     enable_llm
                     and self.llm_provider is not None
+                    and not report.from_cache
+                    and report.llm_verdict is None
                     and report.verdict != VerdictLabel.BENIGN
                     and not (report.static_report and report.static_report.deterministic_block)
                     and report.risk_score >= self.min_llm_risk
@@ -578,6 +593,11 @@ class LiveNpmMonitor:
                         if allowed_daily:
                             with self._state_lock:
                                 stats.llm_escalations += 1
+                            pre_static = (
+                                (report.static_report, static_pipe.last_archive)
+                                if report.static_report is not None and static_pipe.last_archive is not None
+                                else None
+                            )
                             report = llm_pipe.evaluate(
                                 spec,
                                 use_cache=False,
@@ -586,6 +606,7 @@ class LiveNpmMonitor:
                                 enable_diff=True,
                                 enable_llm=True,
                                 triage_only=self.triage_only,
+                                precomputed_static=pre_static,
                                 scan_source="monitor",
                             )
                         else:
@@ -605,6 +626,16 @@ class LiveNpmMonitor:
 
                 pkg_reports.append(report)
                 finding_id = ""
+                saved: dict[str, Any] | None = None
+                if report.verdict in {VerdictLabel.MALICIOUS, VerdictLabel.SUSPICIOUS}:
+                    # Run Bitcoin OTS stamping outside _state_lock so worker threads never stall
+                    saved = self.ledger.record_finding(
+                        report,
+                        scan_source="monitor",
+                        stamp_bitcoin=self.stamp_bitcoin,
+                    )
+                    finding_id = saved["finding_id"]
+
                 with self._state_lock:
                     stats.new_versions_scanned += 1
                     if report.verdict == VerdictLabel.MALICIOUS:
@@ -614,13 +645,7 @@ class LiveNpmMonitor:
                     else:
                         stats.benign_count += 1
 
-                    if report.verdict in {VerdictLabel.MALICIOUS, VerdictLabel.SUSPICIOUS}:
-                        saved = self.ledger.record_finding(
-                            report,
-                            scan_source="monitor",
-                            stamp_bitcoin=self.stamp_bitcoin,
-                        )
-                        finding_id = saved["finding_id"]
+                    if saved is not None:
                         stats.findings_recorded.append(
                             {
                                 "finding_id": finding_id,
@@ -651,10 +676,6 @@ class LiveNpmMonitor:
                             },
                             on_event=on_event,
                         )
-                        self._maybe_push_ledger(stats, on_event=on_event)
-                        self._maybe_submit_openssf_pr(
-                            finding_id, report, stats, on_event=on_event
-                        )
 
                     self.cache.record_scan(
                         ecosystem=report.ecosystem,
@@ -674,28 +695,39 @@ class LiveNpmMonitor:
                         summary=report.summary,
                         finding_id=finding_id,
                     )
+                if saved is not None:
+                    self._maybe_submit_openssf_pr(
+                        finding_id, report, stats, on_event=on_event
+                    )
             except RegistryError as exc:
-                # Oversized tarballs (>5000 files / >100MiB) or 404 races: mark skipped so repeat edits don't re-download
                 with self._state_lock:
-                    stats.skipped_count += 1
-                    self.cache.record_scan(
-                        ecosystem="npm",
-                        name=pkg_name,
-                        version=ver,
-                        integrity="",
-                        published_at="",
-                        scanned_at=datetime.now(UTC).isoformat(),
-                        scan_source="monitor",
-                        verdict="skipped",
-                        risk_score=0,
-                        layers_run=[],
-                        summary=str(exc)[:300],
-                    )
-                    self._log_event(
-                        "info",
-                        f"[dim]Skipped {pkg_name}@{ver}: {exc}[/dim]",
-                        on_event=on_event,
-                    )
+                    if getattr(exc, "permanent", False):
+                        stats.skipped_count += 1
+                        self.cache.record_scan(
+                            ecosystem="npm",
+                            name=pkg_name,
+                            version=ver,
+                            integrity="",
+                            published_at="",
+                            scanned_at=datetime.now(UTC).isoformat(),
+                            scan_source="monitor",
+                            verdict="skipped",
+                            risk_score=0,
+                            layers_run=[],
+                            summary=str(exc)[:300],
+                        )
+                        self._log_event(
+                            "info",
+                            f"[dim]Skipped {pkg_name}@{ver}: {exc}[/dim]",
+                            on_event=on_event,
+                        )
+                    else:
+                        stats.errors += 1
+                        self._log_event(
+                            "error",
+                            f"Transient registry error for {pkg_name}@{ver}: {exc}",
+                            on_event=on_event,
+                        )
             except Exception as exc:
                 with self._state_lock:
                     stats.errors += 1
@@ -772,6 +804,7 @@ class LiveNpmMonitor:
         stats.batches_polled += 1
         stats.changes_seen += len(pkg_names)
 
+        before_findings = len(stats.findings_recorded)
         reports: list[FinalReport] = []
         if pkg_names:
             worker_count = min(self.workers, len(pkg_names))
@@ -805,6 +838,9 @@ class LiveNpmMonitor:
         if new_seq != seq:
             self.cache.set_state("npm_last_seq", new_seq)
             stats.last_seq = new_seq
+
+        if len(stats.findings_recorded) > before_findings:
+            self._maybe_push_ledger(stats, on_event=on_event)
 
         # Periodically upgrade pending Bitcoin `.ots` proofs and run flagged ground-truth checks
         self.maybe_upgrade_ots_and_sync(stats, on_event=on_event)

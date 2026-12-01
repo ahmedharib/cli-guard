@@ -11,6 +11,7 @@ from cli_guard.ecosystems.base import InMemoryArchive
 from cli_guard.ecosystems.npm.ast_scanner import INSTALL_HOOK_NAMES, scan_npm_archive
 from cli_guard.models import (
     CapabilityFinding,
+    CapabilityKind,
     CapabilitySummary,
     PackageMetadata,
     VersionDiff,
@@ -74,22 +75,26 @@ def compute_npm_version_diff(
         elif prev_scripts[k] != cur_cmd:
             modified_scripts[k] = (prev_scripts[k], cur_cmd)
 
-    # AST capability delta: ignore identical (kind, symbol) already present in previous version
-    # (prevents Vite/esbuild content-hashed chunk renames like `dist/chunk-XYZ.js` from inflating risk)
-    prev_kind_sym_set = {(f.kind, f.symbol) for f in prev_caps.findings}
+    # AST capability delta: keep install-reachable findings in modified/added files even if symbol existed elsewhere
+    prev_kind_sym_set = {(f.kind, f.symbol, "install" in f.reachable_from) for f in prev_caps.findings}
     prev_kind_set = {f.kind for f in prev_caps.findings}
+    changed_file_set = set(added_files) | set(modified_files) | {"package.json"}
 
     new_capabilities: list[CapabilityFinding] = []
     for f in current_caps.findings:
-        if (f.kind, f.symbol) not in prev_kind_sym_set:
-            if (
-                f.kind not in prev_kind_set
-                or f.file in added_files
-                or f.file in modified_files
-                or f.file == "package.json"
-                or "install" in f.reachable_from
-            ):
+        key = (f.kind, f.symbol, "install" in f.reachable_from)
+        is_new_in_install = "install" in f.reachable_from and f.file in changed_file_set
+        if key not in prev_kind_sym_set:
+            if f.kind not in prev_kind_set or f.file in changed_file_set or "install" in f.reachable_from:
                 new_capabilities.append(f)
+        elif is_new_in_install and f.kind in {
+            CapabilityKind.EXEC,
+            CapabilityKind.DYNAMIC_EXEC,
+            CapabilityKind.NETWORK,
+            CapabilityKind.SENSITIVE_READ,
+            CapabilityKind.OBFUSCATION,
+        }:
+            new_capabilities.append(f)
 
     # Provenance & maintainer takeover detection (respecting shared CI publisher safeguards)
     provenance_dropped = metadata.previous_has_provenance and not metadata.has_provenance

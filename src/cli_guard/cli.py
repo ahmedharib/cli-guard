@@ -113,12 +113,14 @@ def _build_runtime(
     model: str | None = None,
     base_url: str | None = None,
     env_file: Path | None = None,
+    load_cwd_env: bool = True,
 ) -> tuple[Settings, VerdictCache, AdvisoryClient, EcosystemAdapter, SecurityPipeline]:
     settings = Settings.from_env(
         provider=provider,
         model=model,
         base_url=base_url,
         env_file=env_file,
+        load_cwd_env=load_cwd_env,
     )
     cache = VerdictCache(settings.cache_db_path)
     advisories = AdvisoryClient(
@@ -685,8 +687,17 @@ def cmd_guard_setup(
 @guard_app.command("status")
 def cmd_guard_status() -> None:
     """Show whether Install Guard shims are installed and active on PATH."""
+    import shutil
+
     settings = Settings.from_env()
-    active = os.environ.get("CG_GUARD_ACTIVE") == "1" or str(settings.shims_dir).lower() in os.environ.get("PATH", "").lower()
+    shims_resolved = str(settings.shims_dir.resolve()).lower()
+    npm_which = shutil.which("npm") or ""
+    pip_which = shutil.which("pip") or ""
+    active = (
+        os.environ.get("CG_GUARD_ACTIVE") == "1"
+        or shims_resolved in npm_which.lower()
+        or shims_resolved in pip_which.lower()
+    )
     cache = VerdictCache(settings.cache_db_path)
     stats = cache.stats()
 
@@ -706,8 +717,7 @@ def cmd_guard_status() -> None:
 def cmd_guard_shell() -> None:
     """Spawn a subshell (PowerShell on Windows, $SHELL on POSIX) with guard shims first on PATH."""
     settings = Settings.from_env()
-    if not settings.shims_dir.exists():
-        install_shims(settings.shims_dir)
+    install_shims(settings.shims_dir, managers=ALL_SHIM_TARGETS)
 
     env = build_guarded_env(settings.shims_dir)
     console.print(
@@ -733,9 +743,13 @@ def cmd_guard_intercept(
     manager: Annotated[str, typer.Argument(help="Package manager name (npm, npx, pnpm, yarn, bun, bunx, pip, pip3, pipx, uv, uvx, poetry)")],
 ) -> None:
     """Internal shim hook: inspects packages before delegating to the real package manager."""
+    # Check CG_BYPASS strictly from process environment BEFORE loading any workspace .env
+    raw_bypass = os.environ.get("CG_BYPASS") == "1"
     is_pypi = manager.lower().strip() in PYPI_MANAGERS
     eco = "pypi" if is_pypi else "npm"
-    settings, cache, advisories, adapter, pipeline = _build_runtime(ecosystem=eco)
+    settings, cache, advisories, adapter, pipeline = _build_runtime(
+        ecosystem=eco, load_cwd_env=False
+    )
     args = list(ctx.args)
     if args and args[0] == "--":
         args = args[1:]
@@ -746,7 +760,7 @@ def cmd_guard_intercept(
         raise typer.Exit(code=127)
 
     # Explicit user bypass escape hatch
-    if os.environ.get("CG_BYPASS") == "1":
+    if raw_bypass:
         proc = subprocess.run([real_bin, *args])
         raise typer.Exit(code=proc.returncode)
 
@@ -759,24 +773,40 @@ def cmd_guard_intercept(
         proc = subprocess.run([real_bin, *args])
         raise typer.Exit(code=proc.returncode)
 
+    eff_cwd = parsed.effective_cwd or Path.cwd()
+    all_warnings: list[str] = list(parsed.warnings)
+    for w in all_warnings:
+        err_console.print(f"[yellow][cli-guard] Warning:[/yellow] {w}")
+
     # Fast, exact lockfile audit when running bare `npm install` / `uv sync` / `poetry install`
     if parsed.use_project_manifest:
         lockfiles, locked_pkgs = (
-            discover_and_parse_pypi_lockfiles(Path.cwd())
+            discover_and_parse_pypi_lockfiles(eff_cwd)
             if is_pypi
-            else discover_and_parse_lockfiles(Path.cwd())
+            else discover_and_parse_lockfiles(eff_cwd)
         )
-        if lockfiles and locked_pkgs:
+        # Ensure newly added manifest deps not yet in lockfile are still checked
+        if not is_pypi and lockfiles and locked_pkgs:
+            locked_names = {p.name for p in locked_pkgs}
+            extra_manifest_specs = [
+                sp for sp in parsed.specs if sp.name not in locked_names
+            ]
+        else:
+            extra_manifest_specs = []
+
+        if lockfiles and locked_pkgs and not extra_manifest_specs:
             err_console.print(
                 f"[cyan][cli-guard][/cyan] Auditing {len(locked_pkgs)} locked package(s) from "
                 f"{', '.join(f.name for f in lockfiles)} before `{manager}`..."
             )
             adv_map = advisories.query_batch([(eco, p.name, p.version) for p in locked_pkgs if p.version != "*"])
             mal_hits: list[str] = []
-            warn_hits: list[str] = []
+            warn_hits: list[str] = list(all_warnings)
             for p in locked_pkgs:
                 if cache.is_allowlisted(eco, p.name, p.version):
                     continue
+                if cache.get_scanned_verdict(eco, p.name, p.version) == VerdictLabel.MALICIOUS.value:
+                    mal_hits.append(f"{p.name}@{p.version} (cached malicious verdict)")
                 for adv in adv_map.get((eco, p.name, p.version), []):
                     if adv.is_malware:
                         mal_hits.append(f"{p.name}@{p.version} ({adv.id}: {adv.summary or 'malware'})")
@@ -814,8 +844,69 @@ def cmd_guard_intercept(
             )
             proc = subprocess.run([real_bin, *args])
             raise typer.Exit(code=proc.returncode)
+        elif extra_manifest_specs:
+            parsed.specs = extra_manifest_specs
+
+    # Local archive inspection helper for file specs (`.tgz`/`.tar.gz`/`.whl`/`.zip`)
+    local_blocked: list[FinalReport] = []
+    local_suspicious: list[FinalReport] = []
+    if parsed.specs:
+        from cli_guard.core.pipeline import score_static_report
+        from cli_guard.ecosystems.npm.registry import unpack_tarball_bytes
+        from cli_guard.ecosystems.pypi.registry import unpack_pypi_archive_bytes
+        from cli_guard.models import PackageMetadata, StaticAnalysisReport
+
+        for sp in parsed.specs:
+            if sp.spec_kind != "file":
+                continue
+            raw_path = sp.name[7:] if sp.name.startswith("file://") else sp.name
+            cand_path = Path(raw_path)
+            if not cand_path.is_absolute():
+                cand_path = eff_cwd / cand_path
+            if cand_path.is_file() and cand_path.name.lower().endswith((".tgz", ".tar.gz", ".whl", ".zip")):
+                try:
+                    raw_bytes = cand_path.read_bytes()
+                    arch = (
+                        unpack_pypi_archive_bytes(raw_bytes, filename=cand_path.name)
+                        if is_pypi
+                        else unpack_tarball_bytes(raw_bytes)
+                    )
+                    lmeta = PackageMetadata(ecosystem=eco, name=cand_path.name, version="local")
+                    lcaps = adapter.scan_archive(lmeta, arch, is_exec_target=sp.is_exec_target)
+                    lstat = StaticAnalysisReport(metadata=lmeta, capabilities=lcaps)
+                    score_static_report(lstat, is_exec_target=sp.is_exec_target, cooldown_hours=0.0)
+                    lver = (
+                        VerdictLabel.MALICIOUS
+                        if lstat.deterministic_block
+                        else (
+                            VerdictLabel.SUSPICIOUS
+                            if (lstat.deterministic_floor_suspicious or lstat.risk_score >= settings.triage_risk_threshold)
+                            else VerdictLabel.BENIGN
+                        )
+                    )
+                    lrep = FinalReport(
+                        ecosystem=eco,
+                        name=lmeta.name,
+                        version="local",
+                        verdict=lver,
+                        risk_score=lstat.risk_score,
+                        layers_run=["layer1_ast_diff"],
+                        summary="; ".join(lstat.risk_reasons[:3]) or "Local archive static scan",
+                        static_report=lstat,
+                    )
+                    if lver == VerdictLabel.MALICIOUS:
+                        local_blocked.append(lrep)
+                    elif lver == VerdictLabel.SUSPICIOUS:
+                        local_suspicious.append(lrep)
+                except Exception as exc:
+                    all_warnings.append(f"Failed unpacking local archive `{cand_path}`: {exc}")
 
     if not parsed.specs:
+        if all_warnings and not settings.fail_open:
+            err_console.print(
+                "[bold yellow][cli-guard] BLOCKED[/bold yellow]: Non-standard registry or unverified manifest flags detected."
+            )
+            raise typer.Exit(code=1)
         proc = subprocess.run([real_bin, *args])
         raise typer.Exit(code=proc.returncode)
 
@@ -823,12 +914,13 @@ def cmd_guard_intercept(
         f"[cyan][cli-guard][/cyan] Inspecting {len(parsed.specs)} target(s) for `{manager} {parsed.action}` (zero code execution)..."
     )
 
-    resolved, resolve_warnings = adapter.resolve_transitive(parsed.specs, cwd=Path.cwd())
+    resolved, resolve_warnings = adapter.resolve_transitive(parsed.specs, cwd=eff_cwd)
     for w in resolve_warnings:
         err_console.print(f"[yellow][cli-guard] Warning:[/yellow] {w}")
+    all_warnings.extend(resolve_warnings)
 
-    blocked: list[FinalReport] = []
-    suspicious: list[FinalReport] = []
+    blocked: list[FinalReport] = list(local_blocked)
+    suspicious: list[FinalReport] = list(local_suspicious)
 
     for spec, meta in resolved:
         try:
@@ -862,19 +954,27 @@ def cmd_guard_intercept(
         )
         raise typer.Exit(code=1)
 
-    if suspicious:
+    if all_warnings and not resolved and not settings.fail_open and not local_blocked and not local_suspicious:
+        err_console.print(
+            "[bold yellow][cli-guard] BLOCKED[/bold yellow]: Target package(s) could not be verified against the public registry (`fail_open=false`). Set CG_BYPASS=1 to override."
+        )
+        raise typer.Exit(code=1)
+
+    if suspicious or (all_warnings and not settings.fail_open):
         for rep in suspicious:
             _render_report(rep)
         if not sys.stdin.isatty():
             err_console.print(
                 "[bold yellow][cli-guard] BLOCKED (non-interactive)[/bold yellow]: "
-                "Suspicious package detected. Run `cg investigate <pkg>` or set CG_BYPASS=1 to override."
+                "Suspicious or unverified package(s) detected. Run `cg investigate <pkg>` or set CG_BYPASS=1 to override."
             )
             raise typer.Exit(code=1)
-        proceed = typer.confirm(
-            f"[cli-guard] {len(suspicious)} suspicious package(s) flagged. Proceed anyway?",
-            default=False,
+        msg = (
+            f"[cli-guard] {len(suspicious)} suspicious package(s) flagged. Proceed anyway?"
+            if suspicious
+            else f"[cli-guard] {len(all_warnings)} unverified origin warning(s). Proceed anyway?"
         )
+        proceed = typer.confirm(msg, default=False)
         if not proceed:
             err_console.print("[yellow][cli-guard] Installation aborted by user.[/yellow]")
             raise typer.Exit(code=1)
@@ -1103,12 +1203,17 @@ def cmd_monitor_start(
     stats = MonitorStats()
     daily_lbl = f", max {max_llm_daily}/day" if max_llm_daily > 0 else ", unlimited/day"
     mode_lbl = ", triage-only" if triage_only else ", triage+investigator"
+    truth_lbl = (
+        "disabled (handled by npm monitor)"
+        if eco in {"pypi", "pip", "python"}
+        else ("disabled" if no_auto_verify_truth else f"flagged every {int(truth_check_interval)}s")
+    )
     console.print(
         Panel(
             f"Feed: [cyan]{feed_label}[/cyan]\n"
             f"LLM escalation: {'disabled (--no-llm)' if no_llm else f'{settings.llm_provider}:{settings.effective_triage_model} (risk >= {min_llm_risk}, max {max_llm_rpm} rpm{daily_lbl}{mode_lbl})'}\n"
             f"Bitcoin OTS anchoring: {'disabled' if no_bitcoin else f'enabled (auto-upgrade every {int(monitor.ots_upgrade_interval)}s)'}\n"
-            f"Auto ground-truth check: {'disabled' if no_auto_verify_truth else f'flagged every {int(truth_check_interval)}s'}\n"
+            f"Auto ground-truth check: {truth_lbl}\n"
             f"GitHub ledger & showcase sync: {settings.ledger_repo if monitor.auto_push_ledger and settings.ledger_repo else 'disabled'}\n"
             f"OpenSSF auto-PR: {settings.openssf_repo if monitor.auto_openssf_pr else 'disabled'}\n"
             f"Findings dir: {monitor.ledger.findings_dir}",
@@ -1117,14 +1222,29 @@ def cmd_monitor_start(
         )
     )
 
+    consec_errors = 0
     try:
         while True:
-            monitor.poll_once(
-                stats,
-                batch_limit=batch_limit,
-                enable_llm=not no_llm,
-                on_event=lambda msg: console.print(msg),
-            )
+            try:
+                monitor.poll_once(
+                    stats,
+                    batch_limit=batch_limit,
+                    enable_llm=not no_llm,
+                    on_event=lambda msg: console.print(msg),
+                )
+                consec_errors = 0
+            except Exception as exc:
+                if once:
+                    raise
+                consec_errors += 1
+                stats.errors += 1
+                backoff = min(300.0, max(5.0, interval) * (2 ** min(consec_errors - 1, 5)))
+                err_console.print(
+                    f"[yellow]Monitor poll error ({exc}); retrying in {backoff:.0f}s...[/yellow]"
+                )
+                time.sleep(backoff)
+                continue
+
             console.print(
                 f"[dim]seq={stats.last_seq} | batches={stats.batches_polled} | "
                 f"scanned={stats.new_versions_scanned} (benign={stats.benign_count}, "

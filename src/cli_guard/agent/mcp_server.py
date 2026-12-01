@@ -168,6 +168,10 @@ def execute_mcp_tool(
         eco = _resolve_mcp_ecosystem(pkg, arguments.get("ecosystem"))
         _, _, adapter, pipeline = _make_runtime(cfg, ecosystem=eco)
         spec = adapter.parse_spec(pkg, is_exec_target=bool(arguments.get("as_exec", False)))
+        if spec.spec_kind in {"git", "file", "tarball_url"}:
+            raise ValueError(
+                f"MCP check_package only permits registry package specs (rejected `{spec.spec_kind}`)."
+            )
         report = pipeline.evaluate(
             spec,
             use_cache=True,
@@ -185,6 +189,10 @@ def execute_mcp_tool(
         eco = _resolve_mcp_ecosystem(pkg, arguments.get("ecosystem"))
         _, _, adapter, pipeline = _make_runtime(cfg, ecosystem=eco)
         spec = adapter.parse_spec(pkg)
+        if spec.spec_kind in {"git", "file", "tarball_url"}:
+            raise ValueError(
+                f"MCP investigate_package only permits registry package specs (rejected `{spec.spec_kind}`)."
+            )
         report = pipeline.evaluate(
             spec,
             use_cache=False,
@@ -280,6 +288,12 @@ def handle_mcp_request(
     settings: Settings | None = None,
 ) -> dict[str, Any] | None:
     """Handle one parsed JSON-RPC 2.0 MCP message. Returns response dict or None for notifications."""
+    if not isinstance(msg, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: expected JSON object."},
+        }
     method = msg.get("method")
     req_id = msg.get("id")
 
@@ -305,9 +319,25 @@ def handle_mcp_request(
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
 
     if method == "tools/call":
-        params = msg.get("params") or {}
-        tool_name = str(params.get("name") or "")
-        args = params.get("arguments") or {}
+        raw_params = msg.get("params")
+        if raw_params is None:
+            raw_params = {}
+        if not isinstance(raw_params, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: expected object."},
+            }
+        tool_name = str(raw_params.get("name") or "")
+        args = raw_params.get("arguments")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params.arguments: expected object."},
+            }
         try:
             out = execute_mcp_tool(tool_name, args, settings=settings)
             return {

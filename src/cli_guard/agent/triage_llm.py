@@ -45,6 +45,13 @@ def _numbered_excerpt(text: str, center_line: int, radius: int = 8) -> str:
     return "\n".join(out)
 
 
+def wrap_untrusted_data(text: str, *, attrs: str = "") -> str:
+    """Wrap attacker-controlled content while escaping closing delimiter tags."""
+    safe = text.replace("</untrusted_package_data>", "<\\/untrusted_package_data>")
+    open_tag = f"<untrusted_package_data {attrs}>" if attrs else "<untrusted_package_data>"
+    return f"{open_tag}\n{safe}\n</untrusted_package_data>"
+
+
 def build_triage_evidence_packet(
     report: StaticAnalysisReport,
     text_files: dict[str, str],
@@ -55,6 +62,7 @@ def build_triage_evidence_packet(
     sections: list[str] = []
 
     header = {
+        "ecosystem": meta.ecosystem,
         "package": f"{meta.name}@{meta.version}",
         "age_hours": round(meta.age_hours, 2) if meta.age_hours is not None else None,
         "has_provenance": meta.has_provenance,
@@ -150,7 +158,7 @@ def build_triage_evidence_packet(
         sections.append("NUMBERED_EXCERPTS:\n" + "\n\n".join(excerpt_blocks))
 
     body = "\n\n".join(sections)
-    return f"<untrusted_package_data>\n{body[:max_chars]}\n</untrusted_package_data>"
+    return wrap_untrusted_data(body[:max_chars])
 
 
 def _parse_verdict_dict(data: dict[str, Any], *, model: str, layer: str) -> LLMVerdict:

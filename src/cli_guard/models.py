@@ -47,6 +47,7 @@ class PackageSpec(BaseModel):
     direct: bool = True
     is_exec_target: bool = False  # True for npx / pnpm dlx / yarn dlx / bunx
     spec_kind: str = "registry"  # registry | alias | git | tarball_url | file
+    extras: list[str] = Field(default_factory=list)
 
 
 class AdvisoryMatch(BaseModel):
@@ -64,6 +65,8 @@ class PackageMetadata(BaseModel):
     version: str
     tarball_url: str = ""
     integrity: str = ""  # sha512-...
+    secondary_tarball_url: str | None = None
+    secondary_integrity: str = ""
     published_at: datetime | None = None
     age_hours: float | None = None
     previous_version: str | None = None

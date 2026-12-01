@@ -66,7 +66,11 @@ def parse_pypi_spec(raw: str, *, is_exec_target: bool = False) -> PackageSpec:
             is_exec_target=is_exec_target,
             spec_kind="git",
         )
-    if cleaned.startswith(("file:", "./", "../", "/")) or cleaned == ".":
+    if (
+        cleaned.startswith(("file:", "./", "../", "/"))
+        or cleaned == "."
+        or cleaned.endswith((".whl", ".tar.gz", ".tgz", ".zip"))
+    ):
         return PackageSpec(
             ecosystem="pypi",
             name=cleaned,
@@ -90,7 +94,12 @@ def parse_pypi_spec(raw: str, *, is_exec_target: bool = False) -> PackageSpec:
 
     norm_name = normalize_pypi_name(req.name)
     if req.url:
-        kind = "git" if req.url.startswith(("git+", "hg+", "svn+", "bzr+", "git://")) else "tarball_url"
+        if req.url.startswith(("git+", "hg+", "svn+", "bzr+", "git://")):
+            kind = "git"
+        elif req.url.startswith("file:"):
+            kind = "file"
+        else:
+            kind = "tarball_url"
         return PackageSpec(
             ecosystem="pypi",
             name=req.url if kind == "tarball_url" else f"{norm_name} @ {req.url}",
@@ -108,6 +117,7 @@ def parse_pypi_spec(raw: str, *, is_exec_target: bool = False) -> PackageSpec:
         raw_spec=raw,
         is_exec_target=is_exec_target,
         spec_kind="registry",
+        extras=sorted(str(e) for e in req.extras),
     )
 
 
@@ -145,10 +155,45 @@ class PyPIAdapter(EcosystemAdapter):
         return self.registry.fetch_metadata(spec)
 
     def download_archive(self, metadata: PackageMetadata) -> InMemoryArchive:
-        return self.registry.download_archive(
+        archive = self.registry.download_archive(
             metadata.tarball_url,
             expected_integrity=metadata.integrity,
         )
+        # Also inspect wheel when both sdist and wheel are published so wheel-only payloads are never missed
+        if metadata.secondary_tarball_url:
+            try:
+                wheel_archive = self.registry.download_archive(
+                    metadata.secondary_tarball_url,
+                    expected_integrity=metadata.secondary_integrity,
+                )
+            except RegistryError as exc:
+                archive.anomalous_files["wheel"] = (
+                    f"Secondary wheel download failed ({exc}); split sdist/wheel check incomplete"
+                )
+                return archive
+
+            for bpath in wheel_archive.binary_files:
+                prefixed = bpath if bpath not in archive.binary_files else f"wheel/{bpath}"
+                if prefixed not in archive.binary_files:
+                    archive.binary_files.append(prefixed)
+                archive.file_sizes.setdefault(prefixed, wheel_archive.file_sizes.get(bpath, 0))
+
+            for wpath, wtext in wheel_archive.text_files.items():
+                if wpath not in archive.text_files:
+                    archive.text_files[wpath] = wtext
+                    archive.file_sizes[wpath] = wheel_archive.file_sizes.get(wpath, len(wtext))
+                elif wpath.endswith((".py", ".pyw", ".pth")):
+                    sdist_text = archive.text_files[wpath]
+                    if wtext.strip() != sdist_text.strip():
+                        wheel_key = f"wheel/{wpath}"
+                        archive.text_files[wheel_key] = wtext
+                        archive.file_sizes[wheel_key] = len(wtext)
+                        archive.anomalous_files[wheel_key] = (
+                            f"Source divergence between sdist `{wpath}` and wheel `{wpath}`"
+                        )
+            for apath, areason in wheel_archive.anomalous_files.items():
+                archive.anomalous_files.setdefault(f"wheel/{apath}", areason)
+        return archive
 
     def scan_archive(
         self,
@@ -234,6 +279,10 @@ class PyPIAdapter(EcosystemAdapter):
             resolved.append((spec, meta))
 
             if depth >= max_depth:
+                if meta.dependencies:
+                    warnings.append(
+                        f"Transitive PyPI dependency tree truncated at depth {max_depth} (`{meta.name}=={meta.version}`)."
+                    )
                 continue
 
             for dep_name, dep_spec in meta.dependencies.items():
@@ -250,5 +299,10 @@ class PyPIAdapter(EcosystemAdapter):
                     direct=False,
                 )
                 queue.append((child_spec, depth + 1))
+
+        if queue:
+            warnings.append(
+                f"Transitive PyPI dependency check capped at {max_packages} packages ({len(queue)} remaining)."
+            )
 
         return resolved, warnings

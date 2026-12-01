@@ -13,7 +13,7 @@ from cli_guard.core.advisories import AdvisoryClient
 from cli_guard.core.cache import VerdictCache
 from cli_guard.core.deobfuscate import split_lines_lf
 from cli_guard.core.verifier import verify_llm_verdict
-from cli_guard.ecosystems.base import EcosystemAdapter, InMemoryArchive
+from cli_guard.ecosystems.base import EcosystemAdapter, InMemoryArchive, strip_rel_prefix
 from cli_guard.ecosystems.npm.ast_scanner import INSTALL_HOOK_NAMES
 from cli_guard.llm.base import LLMError, LLMProvider
 from cli_guard.models import (
@@ -109,6 +109,7 @@ def score_static_report(
         CapabilityKind.NETWORK in install_kinds or CapabilityKind.SENSITIVE_READ in install_kinds
     ):
         score += 45
+        det_floor = True
         reasons.append("Install-reachable execution combined with network/credential access")
     elif CapabilityKind.EXEC in install_kinds:
         score += 25
@@ -116,6 +117,7 @@ def score_static_report(
 
     if CapabilityKind.NETWORK in install_kinds and CapabilityKind.SENSITIVE_READ in install_kinds:
         score += 40
+        det_floor = True
         reasons.append("Install-reachable sensitive/env read combined with outbound network")
 
     if CapabilityKind.COMPUTED_REQUIRE in install_kinds or CapabilityKind.DYNAMIC_EXEC in install_kinds:
@@ -134,15 +136,37 @@ def score_static_report(
         if CapabilityKind.DYNAMIC_EXEC in bin_kinds or CapabilityKind.COMPUTED_REQUIRE in bin_kinds:
             score += 30
             reasons.append("Immediate `bin` target uses dynamic eval or computed require()")
+        if CapabilityKind.NETWORK in bin_kinds and CapabilityKind.SENSITIVE_READ in bin_kinds:
+            score += 40
+            reasons.append("Immediate `bin` target reads env/credentials alongside outbound network")
 
-    # Runtime-only sensitive credential + network + obfuscation combo
+    # Runtime-only dangerous capability combinations (catches pure wheels & install-free npm payloads)
+    if CapabilityKind.DYNAMIC_EXEC in all_kinds and CapabilityKind.OBFUSCATION in all_kinds:
+        score += 35
+        reasons.append("Runtime dynamic eval/exec combined with obfuscation")
+        if CapabilityKind.NETWORK in all_kinds or CapabilityKind.EXEC in all_kinds:
+            det_floor = True
+    if CapabilityKind.EXEC not in install_kinds and CapabilityKind.EXEC in all_kinds and (
+        CapabilityKind.NETWORK in all_kinds or CapabilityKind.OBFUSCATION in all_kinds
+    ):
+        score += 35
+        reasons.append("Runtime process/shell execution combined with network or obfuscation")
+
     high_sev_sensitive = any(
         f.kind == CapabilityKind.SENSITIVE_READ and f.severity == Severity.HIGH
         for f in caps.findings
     )
     if high_sev_sensitive and CapabilityKind.NETWORK in all_kinds:
-        score += 20 if meta.has_provenance else 30
+        score += 35 if meta.has_provenance else 45
+        det_floor = True
         reasons.append("References sensitive credential paths (.npmrc/.ssh/.aws/wallets) alongside network code")
+    elif (
+        CapabilityKind.SENSITIVE_READ in all_kinds
+        and CapabilityKind.NETWORK in all_kinds
+        and not (CapabilityKind.NETWORK in install_kinds and CapabilityKind.SENSITIVE_READ in install_kinds)
+    ):
+        score += 20
+        reasons.append("Reads environment/sensitive data alongside network capability")
 
     if caps.has_invisible_unicode:
         score += 40
@@ -214,6 +238,8 @@ def score_static_report(
         reasons.append("Verified npm SLSA provenance attestation present (-10 risk)")
 
     report.risk_score = min(100, score)
+    if report.risk_score >= 70:
+        det_floor = True
     report.risk_reasons = reasons
     report.deterministic_block = det_block
     report.deterministic_floor_suspicious = det_floor
@@ -229,7 +255,7 @@ def _extract_cited_excerpts(
     seen: set[tuple[str, int, int]] = set()
 
     def _slice(file_path: str, start: int, end: int, reason: str, source: str) -> None:
-        norm = file_path.lstrip("./")
+        norm = strip_rel_prefix(file_path)
         text = text_files.get(norm)
         if text is None:
             return
@@ -340,6 +366,7 @@ class SecurityPipeline:
         self.cache = cache
         self.advisories = advisories
         self.llm_provider = llm_provider
+        self.last_archive: InMemoryArchive | None = None
 
     def evaluate(
         self,
@@ -353,73 +380,81 @@ class SecurityPipeline:
         triage_only: bool = False,
         force_investigate: bool = False,
         prefetched_metadata: PackageMetadata | None = None,
+        precomputed_static: tuple[StaticAnalysisReport, InMemoryArchive] | None = None,
         scan_source: str = "check",
     ) -> FinalReport:
         layers_run: list[str] = ["layer0_metadata_advisories"]
 
-        meta = prefetched_metadata or self.adapter.fetch_metadata(spec)
+        if precomputed_static is not None:
+            static_report, archive = precomputed_static
+            meta = static_report.metadata
+            self.last_archive = archive
+            layers_run.append("layer1_ast_diff")
+        else:
+            meta = prefetched_metadata or self.adapter.fetch_metadata(spec)
 
-        # User explicit allowlist bypass
-        if self.cache.is_allowlisted(meta.ecosystem, meta.name, meta.version):
-            return FinalReport(
-                ecosystem=meta.ecosystem,
-                name=meta.name,
-                version=meta.version,
-                integrity=meta.integrity,
-                verdict=VerdictLabel.BENIGN,
-                risk_score=0,
-                from_cache=True,
-                layers_run=["allowlist"],
-                summary="Explicitly allowlisted by user.",
+            # User explicit allowlist bypass
+            if self.cache.is_allowlisted(meta.ecosystem, meta.name, meta.version):
+                return FinalReport(
+                    ecosystem=meta.ecosystem,
+                    name=meta.name,
+                    version=meta.version,
+                    integrity=meta.integrity,
+                    verdict=VerdictLabel.BENIGN,
+                    risk_score=0,
+                    from_cache=True,
+                    layers_run=["allowlist"],
+                    summary="Explicitly allowlisted by user.",
+                )
+
+            # Layer 0a: Content-addressed SQLite cache hit (skip when forcing deep investigation)
+            if use_cache and not force_investigate and meta.integrity:
+                cached = self.cache.get(meta.ecosystem, meta.name, meta.version, meta.integrity)
+                if cached is not None:
+                    return cached
+
+            # Layer 0b: OSV + local blocklist advisories
+            adv_matches = self.advisories.query_one(meta.ecosystem, meta.name, meta.version)
+
+            # Layer 1: In-memory archive unpack + AST + Version Diff + Typosquat + Phantom deps
+            layers_run.append("layer1_ast_diff")
+            archive = self.adapter.download_archive(meta)
+            self.last_archive = archive
+            caps = self.adapter.scan_archive(meta, archive, is_exec_target=spec.is_exec_target)
+            typosquats = self.adapter.detect_typosquat(meta.name)
+            phantom_deps, external_deps = self.adapter.detect_phantom_and_external_deps(meta)
+
+            version_diff = None
+            if enable_diff and meta.previous_version:
+                version_diff = self.adapter.compute_version_diff(meta, archive, caps)
+
+            static_report = StaticAnalysisReport(
+                metadata=meta,
+                advisories=adv_matches,
+                capabilities=caps,
+                version_diff=version_diff,
+                typosquat_targets=typosquats,
+                phantom_dependencies=phantom_deps,
+                external_dependencies=external_deps,
+            )
+            score_static_report(
+                static_report,
+                is_exec_target=spec.is_exec_target,
+                cooldown_hours=self.settings.cooldown_hours,
             )
 
-        # Layer 0a: Content-addressed SQLite cache hit (skip when forcing deep investigation)
-        if use_cache and not force_investigate and meta.integrity:
-            cached = self.cache.get(meta.ecosystem, meta.name, meta.version, meta.integrity)
-            if cached is not None:
-                return cached
-
-        # Layer 0b: OSV + local blocklist advisories
-        adv_matches = self.advisories.query_one(meta.ecosystem, meta.name, meta.version)
-
-        # Layer 1: In-memory archive unpack + Tree-sitter AST + Version Diff + Typosquat + Phantom deps
-        layers_run.append("layer1_ast_diff")
-        archive: InMemoryArchive = self.adapter.download_archive(meta)
-        caps = self.adapter.scan_archive(meta, archive, is_exec_target=spec.is_exec_target)
-        typosquats = self.adapter.detect_typosquat(meta.name)
-        phantom_deps, external_deps = self.adapter.detect_phantom_and_external_deps(meta)
-
-        version_diff = None
-        if enable_diff and meta.previous_version:
-            version_diff = self.adapter.compute_version_diff(meta, archive, caps)
-
-        static_report = StaticAnalysisReport(
-            metadata=meta,
-            advisories=adv_matches,
-            capabilities=caps,
-            version_diff=version_diff,
-            typosquat_targets=typosquats,
-            phantom_dependencies=phantom_deps,
-            external_dependencies=external_deps,
-        )
-        score_static_report(
-            static_report,
-            is_exec_target=spec.is_exec_target,
-            cooldown_hours=self.settings.cooldown_hours,
-        )
-
-        # Layer 1b: Cross-package campaign infrastructure memory (0 LLM tokens for repeat C2 URLs)
-        archive_urls = _extract_candidate_campaign_urls(
-            [txt for path, txt in archive.text_files.items() if path != "README.md"]
-        )
-        campaign_hits = self.cache.match_campaign_endpoints(archive_urls)
-        if campaign_hits:
-            static_report.risk_score = 100
-            static_report.deterministic_block = True
-            for hit_url, src_pkg, _ in campaign_hits[:3]:
-                static_report.risk_reasons.append(
-                    f"Matches known malicious campaign endpoint `{hit_url}` (from {src_pkg})"
-                )
+            # Layer 1b: Cross-package campaign infrastructure memory (0 LLM tokens for repeat C2 URLs)
+            archive_urls = _extract_candidate_campaign_urls(
+                [txt for path, txt in archive.text_files.items() if path != "README.md"]
+            )
+            campaign_hits = self.cache.match_campaign_endpoints(archive_urls)
+            if campaign_hits:
+                static_report.risk_score = 100
+                static_report.deterministic_block = True
+                for hit_url, src_pkg, _ in campaign_hits[:3]:
+                    static_report.risk_reasons.append(
+                        f"Matches known malicious campaign endpoint `{hit_url}` (from {src_pkg})"
+                    )
 
         # Fast-exit deterministic block (unless user explicitly wants forensic investigation)
         if static_report.deterministic_block and not force_investigate:
@@ -470,6 +505,7 @@ class SecurityPipeline:
 
         # Layer 2 & Layer 3: Pluggable LLM escalation (when enabled and provider configured)
         llm_verdict: LLMVerdict | None = None
+        triage_verdict: LLMVerdict | None = None
         verification = None
         extra: dict[str, object] = {}
 
@@ -494,6 +530,7 @@ class SecurityPipeline:
                         static_report,
                         archive.text_files,
                     )
+                    triage_verdict = llm_verdict
                     needs_deep_dive = (
                         not triage_only
                         and (
@@ -516,14 +553,18 @@ class SecurityPipeline:
                             max_turns=self.settings.max_investigator_turns,
                         )
                         extra["investigator_trace"] = trace
+            except LLMError as exc:
+                extra["llm_error"] = str(exc)
+                # Never throw away a completed Layer 2 triage verdict if Layer 3 fails
+                if llm_verdict is None and triage_verdict is not None:
+                    llm_verdict = triage_verdict
 
+            if llm_verdict is not None:
                 verification = verify_llm_verdict(
                     llm_verdict,
                     static_report,
                     archive.line_counts,
                 )
-            except LLMError as exc:
-                extra["llm_error"] = str(exc)
 
         # Finalize verdict
         if llm_verdict is not None and verification is not None:

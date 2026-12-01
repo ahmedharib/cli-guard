@@ -17,7 +17,7 @@ import httpx
 
 from cli_guard.config import Settings
 from cli_guard.core.cache import VerdictCache
-from cli_guard.ledger.store import FindingsLedgerStore
+from cli_guard.ledger.store import FindingsLedgerStore, _atomic_write_text, ledger_file_lock
 from cli_guard.models import FinalReport
 
 
@@ -101,13 +101,13 @@ def hydrate_state_from_snapshot(
         cache.set_state("npm_last_seq", snap_seq)
         res.seq_restored = snap_seq
 
-    # 2. Merge scanned_packages (INSERT OR IGNORE keeps newer local records intact)
+    # 2. Merge scanned_packages (skip public_safe redacted rows; INSERT OR IGNORE keeps local records)
     for row in snapshot.get("scanned_packages") or []:
         if not isinstance(row, dict):
             continue
         name = str(row.get("name") or "").strip()
         version = str(row.get("version") or "").strip()
-        if not name or not version:
+        if not name or not version or name.startswith("[redacted:") or version == "*":
             continue
         inserted = cache.record_scan_if_missing(
             ecosystem=str(row.get("ecosystem") or "npm"),
@@ -147,66 +147,68 @@ def hydrate_state_from_snapshot(
             continue
         fpath = ledger.findings_dir / f"{fid}.json"
         if not fpath.exists():
-            fpath.write_text(json.dumps(item, indent=2), encoding="utf-8")
+            _atomic_write_text(fpath, json.dumps(item, indent=2))
             res.findings_added += 1
 
     # 4. Merge public ledger entries (preserving chronological order and deduplicating by finding_id)
-    existing_entries = ledger.list_ledger_entries()
-    existing_ids = {str(e.get("finding_id")) for e in existing_entries if e.get("finding_id")}
-    # snapshot["ledger"] is newest-first; reverse to restore chronological append order
-    snap_ledger = list(reversed(snapshot.get("ledger") or []))
-    new_ledger_rows: list[dict[str, Any]] = []
-    for entry in snap_ledger:
-        if not isinstance(entry, dict):
-            continue
-        fid = str(entry.get("finding_id") or "").strip()
-        if not fid or fid in existing_ids:
-            continue
-        existing_ids.add(fid)
-        new_ledger_rows.append(entry)
+    with ledger_file_lock(settings.data_dir):
+        existing_entries = ledger.list_ledger_entries()
+        existing_ids = {str(e.get("finding_id")) for e in existing_entries if e.get("finding_id")}
+        # snapshot["ledger"] is newest-first; reverse to restore chronological append order
+        snap_ledger = list(reversed(snapshot.get("ledger") or []))
+        new_ledger_rows: list[dict[str, Any]] = []
+        for entry in snap_ledger:
+            if not isinstance(entry, dict):
+                continue
+            fid = str(entry.get("finding_id") or "").strip()
+            if not fid or fid in existing_ids:
+                continue
+            existing_ids.add(fid)
+            new_ledger_rows.append(entry)
 
-    if new_ledger_rows:
-        combined = new_ledger_rows + existing_entries
-        ledger.ledger_path.write_text(
-            "".join(json.dumps(e) + "\n" for e in combined),
-            encoding="utf-8",
-        )
-        res.ledger_added = len(new_ledger_rows)
+        if new_ledger_rows:
+            combined = new_ledger_rows + existing_entries
+            _atomic_write_text(
+                ledger.ledger_path,
+                "".join(json.dumps(e) + "\n" for e in combined),
+            )
+            res.ledger_added = len(new_ledger_rows)
 
     # 5. Merge monitor logs (preserving chronological order, deduped by (ts_utc, message))
     settings.logs_dir.mkdir(parents=True, exist_ok=True)
     log_path = settings.logs_dir / "monitor.jsonl"
-    existing_logs: list[dict[str, Any]] = []
-    if log_path.exists():
-        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                existing_logs.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    with ledger_file_lock(settings.data_dir):
+        existing_logs: list[dict[str, Any]] = []
+        if log_path.exists():
+            for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    existing_logs.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
 
-    existing_log_keys = {
-        (str(e.get("ts_utc", "")), str(e.get("message", ""))) for e in existing_logs
-    }
-    snap_logs = list(reversed(snapshot.get("logs") or []))
-    new_logs: list[dict[str, Any]] = []
-    for entry in snap_logs:
-        if not isinstance(entry, dict):
-            continue
-        key = (str(entry.get("ts_utc", "")), str(entry.get("message", "")))
-        if not key[1] or key in existing_log_keys:
-            continue
-        existing_log_keys.add(key)
-        new_logs.append(entry)
+        existing_log_keys = {
+            (str(e.get("ts_utc", "")), str(e.get("message", ""))) for e in existing_logs
+        }
+        snap_logs = list(reversed(snapshot.get("logs") or []))
+        new_logs: list[dict[str, Any]] = []
+        for entry in snap_logs:
+            if not isinstance(entry, dict):
+                continue
+            key = (str(entry.get("ts_utc", "")), str(entry.get("message", "")))
+            if not key[1] or key in existing_log_keys:
+                continue
+            existing_log_keys.add(key)
+            new_logs.append(entry)
 
-    if new_logs:
-        merged_logs = new_logs + existing_logs
-        log_path.write_text(
-            "".join(json.dumps(e) + "\n" for e in merged_logs[-500:]),
-            encoding="utf-8",
-        )
-        res.logs_added = len(new_logs)
+        if new_logs:
+            merged_logs = new_logs + existing_logs
+            _atomic_write_text(
+                log_path,
+                "".join(json.dumps(e) + "\n" for e in merged_logs[-500:]),
+            )
+            res.logs_added = len(new_logs)
 
     return res
