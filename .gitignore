@@ -10,3 +10,6 @@ build/
 *.db
 *.sqlite3
 cg-todos
+render_full_demo.py
+terminal_graphic_studio.html
+cli_guard_full_demo.mp4

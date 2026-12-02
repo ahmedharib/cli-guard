@@ -1305,6 +1305,7 @@ def cmd_monitor_verify_truth(
         limit=limit,
         upgrade_ots=not no_ots_upgrade,
         auto_reveal=auto_reveal,
+        on_progress=None if json_out else console.print,
     )
     if json_out:
         print(json.dumps(res, indent=2))

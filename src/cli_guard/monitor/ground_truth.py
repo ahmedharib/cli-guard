@@ -242,8 +242,12 @@ def run_ground_truth_verification(
     upgrade_ots: bool = True,
     auto_reveal: bool = False,
     output_dir: Path | None = None,
+    on_progress: Any | None = None,
 ) -> dict[str, Any]:
-    """Verify all scanned packages against OSV MAL-* and official npm registry status."""
+    """Verify all scanned packages against OSV MAL-* and official npm/PyPI registry status."""
+    def _emit(msg: str) -> None:
+        if on_progress is not None:
+            on_progress(msg)
     cache = VerdictCache(settings.cache_db_path)
     advisories = AdvisoryClient(osv_api_url=settings.osv_api_url, cache=cache)
     ledger = FindingsLedgerStore(settings.data_dir)
@@ -297,11 +301,13 @@ def run_ground_truth_verification(
             )
 
     if upgrade_ots:
+        _emit("[dim]Upgrading Bitcoin OTS proofs...[/dim]")
         ledger.upgrade_all_ots(verify_bitcoin_header=True)
 
     ledger_by_id = {e.get("finding_id"): e for e in ledger.list_ledger_entries()}
 
     # Batch query OSV across all scanned packages
+    _emit(f"[dim]Querying OSV advisories for {len(scanned_rows)} package(s)...[/dim]")
     osv_queries = [
         (str(r.get("ecosystem") or "npm").lower(), r["name"], r["version"])
         for r in scanned_rows
@@ -323,14 +329,20 @@ def run_ground_truth_verification(
 
     statuses_by_idx: dict[int, NpmOfficialStatus] = {}
     if scanned_rows:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(scanned_rows))) as pool:
+        total_rows = len(scanned_rows)
+        _emit(f"[dim]Checking official npm/PyPI status for {total_rows} package(s)...[/dim]")
+        done_count = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, total_rows)) as pool:
             futs = {pool.submit(_check_row, r): idx for idx, r in enumerate(scanned_rows)}
             for fut in concurrent.futures.as_completed(futs):
                 idx = futs[fut]
+                done_count += 1
                 try:
                     statuses_by_idx[idx] = fut.result()
                 except Exception as exc:
                     statuses_by_idx[idx] = NpmOfficialStatus(state="error", reason=str(exc))
+                if done_count % 25 == 0 or done_count == total_rows:
+                    _emit(f"[dim]Registry status checked: {done_count}/{total_rows}[/dim]")
 
     now_dt = datetime.now(UTC)
     verified_rows: list[PackageVerificationRow] = []
