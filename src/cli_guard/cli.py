@@ -1400,82 +1400,130 @@ def cmd_monitor_sync(
     full: Annotated[bool, typer.Option("--full", help="Verify all scanned packages (not just flagged) against OSV/npm")] = False,
     repo: Annotated[str | None, typer.Option("--repo", help="Public GitHub ledger repo override")] = None,
     no_push: Annotated[bool, typer.Option("--no-push", help="Skip pushing ledger & public_snapshot.json to GitHub")] = False,
+    no_ots_upgrade: Annotated[bool, typer.Option("--no-ots-upgrade", help="Skip upgrading pending Bitcoin OTS proofs")] = False,
+    watch: Annotated[bool, typer.Option("--watch", help="Run continuously in a loop (confirm Bitcoin OTS + verify truth + push ledger)")] = False,
+    interval: Annotated[float, typer.Option("--interval", help="Seconds between cycles when --watch is enabled")] = 1800.0,
     json_out: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """One-shot maintenance cycle: upgrade pending Bitcoin OTS -> verify ground truth -> push live ledger & showcase."""
+    """Upgrade pending Bitcoin OTS -> verify ground truth -> push live ledger & showcase (add --watch to loop)."""
     settings = Settings.from_env()
     ledger = FindingsLedgerStore(settings.data_dir)
-
-    ots_statuses = ledger.upgrade_all_ots(verify_bitcoin_header=True)
-    ots_confirmed = sum(1 for s in ots_statuses if s.state == "confirmed")
-
-    gt = run_ground_truth_verification(
-        settings,
-        only_flagged=not full,
-        upgrade_ots=False,
-        auto_reveal=True,
-    )
-
-    push_summary: dict[str, object] = {"skipped": True, "reason": "disabled"}
     target_repo = repo or settings.ledger_repo
-    if not no_push and target_repo and settings.github_token:
-        try:
-            sync_res = push_ledger_to_github(
-                ledger,
-                repo=target_repo,
-                token=settings.github_token,
-                auto_create=True,
-                settings=settings,
-                include_public_snapshot=True,
-            )
-            push_summary = {
-                "skipped": False,
-                "repo": sync_res.repo,
-                "uploaded": sync_res.uploaded_files,
-                "unchanged": sync_res.skipped_files,
-                "errors": sync_res.errors,
-            }
-        except GitHubSyncError as exc:
-            push_summary = {"skipped": False, "repo": target_repo, "errors": [str(exc)]}
-    elif not no_push:
-        push_summary = {
-            "skipped": True,
-            "reason": "Set GITHUB_TOKEN and CG_LEDGER_REPO to enable automatic GitHub sync.",
-        }
 
-    summary = {
-        "ots_total": len(ots_statuses),
-        "ots_confirmed": ots_confirmed,
-        "ground_truth_checked": gt["total_checked"],
-        "ground_truth_counts": gt["counts"],
-        "auto_revealed": gt["auto_revealed_finding_ids"],
-        "report_md": gt["markdown_report_path"],
-        "github_push": push_summary,
-    }
-    if json_out:
-        print(json.dumps(summary, indent=2))
+    def _run_once() -> None:
+        progress = None if json_out else console.print
+        if no_ots_upgrade:
+            ots_statuses = []
+            ots_confirmed = sum(
+                1 for e in ledger.list_ledger_entries() if e.get("ots_status") == "confirmed"
+            )
+        else:
+            if progress:
+                progress("[dim]Upgrading Bitcoin OTS proofs...[/dim]")
+            ots_statuses = ledger.upgrade_all_ots(verify_bitcoin_header=True)
+            ots_confirmed = sum(1 for s in ots_statuses if s.state == "confirmed")
+
+        gt = run_ground_truth_verification(
+            settings,
+            only_flagged=not full,
+            upgrade_ots=False,
+            auto_reveal=True,
+            on_progress=progress,
+        )
+
+        push_summary: dict[str, object] = {"skipped": True, "reason": "disabled"}
+        if not no_push and target_repo and settings.github_token:
+            if progress:
+                progress(f"[dim]Syncing ledger & public_snapshot.json to {target_repo}...[/dim]")
+            try:
+                sync_res = push_ledger_to_github(
+                    ledger,
+                    repo=target_repo,
+                    token=settings.github_token,
+                    auto_create=True,
+                    settings=settings,
+                    include_public_snapshot=True,
+                )
+                push_summary = {
+                    "skipped": False,
+                    "repo": sync_res.repo,
+                    "uploaded": sync_res.uploaded_files,
+                    "unchanged": sync_res.skipped_files,
+                    "errors": sync_res.errors,
+                }
+            except GitHubSyncError as exc:
+                push_summary = {"skipped": False, "repo": target_repo, "errors": [str(exc)]}
+        elif not no_push:
+            push_summary = {
+                "skipped": True,
+                "reason": "Set GITHUB_TOKEN and CG_LEDGER_REPO to enable automatic GitHub sync.",
+            }
+
+        summary = {
+            "ots_total": len(ots_statuses),
+            "ots_confirmed": ots_confirmed,
+            "ground_truth_checked": gt["total_checked"],
+            "ground_truth_counts": gt["counts"],
+            "auto_revealed": gt["auto_revealed_finding_ids"],
+            "report_md": gt["markdown_report_path"],
+            "github_push": push_summary,
+        }
+        if json_out:
+            print(json.dumps(summary, indent=2))
+            return
+
+        counts = gt["counts"]
+        push_txt = (
+            f"{push_summary.get('repo')} (uploaded={len(push_summary.get('uploaded', []))}, "
+            f"unchanged={len(push_summary.get('unchanged', []))})"
+            if not push_summary.get("skipped")
+            else f"skipped ({push_summary.get('reason')})"
+        )
+        ots_total_lbl = len(ots_statuses) if ots_statuses else len(ledger.list_ledger_entries())
+        console.print(
+            Panel(
+                f"Bitcoin OTS proofs confirmed: [green]{ots_confirmed}/{ots_total_lbl}[/green]\n"
+                f"Ground truth checked: [bold]{gt['total_checked']}[/bold] "
+                f"(TP={counts['TRUE_POSITIVE_EARLY_CATCH'] + counts['TRUE_POSITIVE_POST_DISCLOSURE']}, "
+                f"pending={counts['PENDING_FLAG']}, removed_unconfirmed={counts.get('REMOVED_UNCONFIRMED', 0)})\n"
+                f"Auto-revealed findings: {len(gt['auto_revealed_finding_ids'])}\n"
+                f"GitHub ledger & live showcase sync: {push_txt}\n"
+                f"Report saved: {gt['markdown_report_path']}",
+                title="cli-guard Sync Complete",
+                expand=False,
+            )
+        )
+
+    if not watch:
+        _run_once()
         return
 
-    counts = gt["counts"]
-    push_txt = (
-        f"{push_summary.get('repo')} (uploaded={len(push_summary.get('uploaded', []))}, "
-        f"unchanged={len(push_summary.get('unchanged', []))})"
-        if not push_summary.get("skipped")
-        else f"skipped ({push_summary.get('reason')})"
-    )
     console.print(
         Panel(
-            f"Bitcoin OTS proofs confirmed: [green]{ots_confirmed}/{len(ots_statuses)}[/green]\n"
-            f"Ground truth checked: [bold]{gt['total_checked']}[/bold] "
-            f"(TP={counts['TRUE_POSITIVE_EARLY_CATCH'] + counts['TRUE_POSITIVE_POST_DISCLOSURE']}, "
-            f"pending={counts['PENDING_FLAG']}, removed_unconfirmed={counts.get('REMOVED_UNCONFIRMED', 0)})\n"
-            f"Auto-revealed findings: {len(gt['auto_revealed_finding_ids'])}\n"
-            f"GitHub ledger & live showcase sync: {push_txt}\n"
-            f"Report saved: {gt['markdown_report_path']}",
-            title="cli-guard Daily Sync Complete",
+            f"Mode: continuous OTS confirmation + ground-truth verification\n"
+            f"Interval: every {int(max(10.0, interval))}s\n"
+            f"Scope: {'all scanned' if full else 'flagged only'}\n"
+            f"GitHub ledger sync: {target_repo if (not no_push and target_repo and settings.github_token) else 'disabled'}",
+            title="cli-guard Truth & Bitcoin OTS Watch",
             expand=False,
         )
     )
+    consec_errors = 0
+    try:
+        while True:
+            try:
+                _run_once()
+                consec_errors = 0
+            except Exception as exc:
+                consec_errors += 1
+                backoff = min(300.0, max(10.0, interval) * (2 ** min(consec_errors - 1, 4)))
+                err_console.print(f"[yellow]Sync cycle error ({exc}); retrying in {backoff:.0f}s...[/yellow]")
+                time.sleep(backoff)
+                continue
+            console.print(f"[dim]Next OTS/truth check in {int(max(10.0, interval))}s...[/dim]")
+            time.sleep(max(10.0, interval))
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Truth/OTS watch stopped cleanly.[/yellow]")
 
 
 @monitor_app.command("schedule")
